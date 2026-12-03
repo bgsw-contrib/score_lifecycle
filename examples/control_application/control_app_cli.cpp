@@ -15,7 +15,6 @@
 #include "control.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/ipc/socket.hpp"
 
-// Demo tool: the control queue is single-producer, so only one request may be sent at a time.
 int main(int argc, char** argv)
 {
     if (argc <= 1)
