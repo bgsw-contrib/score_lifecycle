@@ -13,6 +13,7 @@
 #ifndef COMPONENT_CONFIG_HPP
 #define COMPONENT_CONFIG_HPP
 
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <chrono>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "score/mw/launch_manager/configuration/environment_config.hpp"
+#include "score/mw/launch_manager/configuration/process_command.hpp"
 #include "score/mw/launch_manager/configuration/recovery_action_config.hpp"
 
 namespace score::mw::lifecycle::internal::configuration
@@ -71,12 +73,16 @@ enum class ProcessState : std::uint8_t
 
 using ReadyCondition = std::variant<ProcessState, FileState>;
 
+struct ResourceLimit
+{
+    int resource;
+    struct ::rlimit limit;
+};
+
 struct ComponentProperties
 {
-    std::string binary_name;
     ApplicationProfile application_profile{};
     std::vector<std::string> depends_on;
-    std::vector<std::string> process_arguments;
     ReadyCondition ready_condition;
 };
 struct Sandbox
@@ -87,28 +93,27 @@ struct Sandbox
     std::optional<std::string> security_policy;
     std::int32_t scheduling_policy;
     std::int32_t scheduling_priority{};
-    std::optional<std::uint64_t> max_memory_usage;
-    std::optional<std::uint32_t> max_cpu_usage;
+    std::vector<ResourceLimit> rlimits;
     std::optional<std::uint64_t> affinity_mask;
 };
-
 struct DeploymentConfig
 {
     uint32_t ready_timeout_ms{};
     uint32_t shutdown_timeout_ms{};
     Environment environmental_variables;
-    std::string executable_path;
+    ProcessCommand process_command;
     std::string working_dir;
-    std::optional<RestartAction> ready_recovery_action;
-    // Currently only SwitchRunTargetAction is supported here, RestartAction to be added in the future
-    std::optional<SwitchRunTargetAction> recovery_action;
+    // Total number of activation attempts, including the first one. At least 1.
+    std::uint8_t activation_attempts{1U};
+    // Currently not evaluated by the Launch Manager
+    std::uint32_t activation_retry_delay_ms{};
+    std::optional<RecoveryAction> recovery_action;
     Sandbox sandbox{};
 };
 
 struct ComponentConfig
 {
     std::string name;
-    std::string description;
     ComponentProperties component_properties{};
     DeploymentConfig deployment_config{};
 };

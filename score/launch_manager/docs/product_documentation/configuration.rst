@@ -89,29 +89,6 @@ evaluation_cycle_ms (integer, optional)
     Description: Specifies the length, in milliseconds, of the time window used by the **Launch Manager** to assess incoming alive supervision reports from components.
     Constraint: Must be greater than 0.
 
-.. _lm_conf_watchdog_object_:
-
-watchdog (object)
-^^^^^^^^^^^^^^^^^
-
-**Description:**
-  Defines a reusable type that contains configuration parameters for the external watchdog device, used to monitor the overall system health and initiate resets if necessary.
-
-**Properties:**
-
-device_file_path (string, optional)
-    Description: Specifies the absolute path to the external watchdog device file (e.g., ``/dev/watchdog``).
-
-max_timeout_ms (integer, optional)
-    Description: Specifies the maximum timeout value, in milliseconds, that the **Launch Manager** configures on the external watchdog during startup. The external watchdog uses this timeout as the deadline for receiving periodic alive reports from the **Launch Manager**.
-    Constraint: Must be 0 or greater.
-
-deactivate_on_shutdown (boolean, optional)
-    Description: Specifies whether the **Launch Manager** disables the external watchdog during shutdown. When set to ``true``, the watchdog is deactivated; when ``false``, it remains active, potentially triggering a reset if the shutdown is prolonged.
-
-require_magic_close (boolean, optional)
-    Description: Specifies whether the **Launch Manager** performs a defined shutdown sequence to inform the external watchdog that the shutdown is intentional and to prevent a watchdog-initiated reset. When ``true``, the magic close sequence is performed; when ``false``, it is not, which might lead to an unintentional reset.
-
 .. _lm_conf_recovery_action_object_:
 
 recovery_action (object)
@@ -125,15 +102,10 @@ recovery_action (object)
 **Properties:**
 
 restart (object, optional)
-    Description: Defines a recovery action that restarts the POSIX process associated with this component.
-
-restart.number_of_attempts (integer, optional)
-    Description: Specifies the maximum number of restart attempts before the **Launch Manager** concludes that recovery cannot succeed for the component.
-    Constraint: Must be between 0 and 255 inclusive.
-
-restart.delay_before_restart_ms (integer, optional)
-    Description: Specifies the delay duration, in milliseconds, that the **Launch Manager** waits before initiating a restart attempt.
-    Constraint: Must be 0 or greater.
+    Description: Defines a recovery action that attempts to reactivate the failed component.
+    Only the affected component is reactivated, while dependent components continue running and the active **Run Target** remains active.
+    The action takes no parameters and must be specified as an empty object (``"restart": {}``). If reactivation fails, the **Launch Manager** activates the ``fallback_run_target``.
+    Only supported for components (``deployment_config.recovery_action``), not for **Run Targets**.
 
 switch_run_target (object, optional)
     Description: Defines a recovery action that switches to a different **Run Target**. This can be a new **Run Target** or the current one to retry its activation.
@@ -235,6 +207,8 @@ ready_condition.process_state (string, optional)
 
 ready_condition.file_state (object, optional)
     Description: Specifies a ready condition based on the existence of a file at a given path.
+    If the component's process terminates before the file has reached the required state, the file state is checked once more and the component fails to become ready if it is not met.
+    Exception: if ``application_profile.is_self_terminating`` is ``true`` and the process exits with status 0, the **Launch Manager** keeps checking the file state until it is met or the ``ready_timeout_ms`` expires.
 
 ready_condition.file_state.file_path (string, required)
     Description: Specifies the absolute path to the file being watched.
@@ -281,13 +255,19 @@ bin_dir (string, optional)
 working_dir (string, optional)
     Description: Specifies the directory to be used as the working directory for the component during execution. If not defined, the binary's directory (``bin_dir``) is used as the working directory by default.
 
-ready_recovery_action (object, optional)
-    Description: Specifies the recovery action to execute when the component fails to reach its **Ready State** within the configured ``ready_timeout_ms``. This action is limited to ``restart`` operations.
-    Reference: This property refers to the ``recovery_action`` reusable type defined in this schema, specifically enforcing the ``restart`` option.
+activation_attempts (integer, optional)
+    Description: Specifies the total number of attempts, including the first one, the **Launch Manager** makes to activate a component if it fails to reach its **Ready State**. A value of 1 means the component is started once and not retried. If the component fails to reach its **Ready State** after all attempts, the corresponding **Run Target** activation or recovery action fails.
+    Constraint: Must be between 1 and 255 inclusive.
+    Default: 1
+
+activation_retry_delay_ms (integer, optional)
+    Description: Specifies the delay duration, in milliseconds, that the **Launch Manager** waits before each activation retry. This value is currently not evaluated by the **Launch Manager**.
+    Constraint: Must be between 0 and 4294967295 inclusive.
+    Default: 0
 
 recovery_action (object, optional)
-    Description: Specifies the recovery action to execute when the component malfunctions after successfully reaching its **Ready State**. This action is limited to ``switch_run_target`` operations.
-    Reference: This property refers to the ``recovery_action`` reusable type defined in this schema, specifically enforcing the ``switch_run_target`` option.
+    Description: Specifies the recovery action to execute when the component malfunctions outside of a **Run Target** activation. Either ``restart`` to reactivate only this component, or ``switch_run_target`` to switch to another **Run Target**.
+    Reference: This property refers to the ``recovery_action`` reusable type defined in this schema.
 
 sandbox (object, optional)
     Description: Defines the sandbox configuration parameters that isolate and constrain the component's runtime execution, enhancing system security and stability.
@@ -314,13 +294,33 @@ sandbox.scheduling_policy (string, optional)
 sandbox.scheduling_priority (integer, optional)
     Description: Specifies the scheduling priority applied to the component's initial thread, influencing its allocation of CPU time.
 
-sandbox.max_memory_usage (integer, optional)
-    Description: Specifies the maximum amount of memory, in bytes, that the component is permitted to use during runtime.
-    Constraint: Must be greater than 0.
+sandbox.rlimits (object, optional)
+    Description: Defines the POSIX resource limits (rlimits) applied to the component before it is executed.
 
-sandbox.max_cpu_usage (integer, optional)
-    Description: Specifies the maximum CPU usage limit for the component, expressed as a percentage (%) of total CPU capacity.
-    Constraint: Must be greater than 0.
+    Each key names a resource limit specified by POSIX.1 (XSI). For the meaning of a limit and the behaviour when it is exceeded, see ``setrlimit(2)`` and IEEE Std 1003.1 ``<sys/resource.h>``.
+
+    A value is either a single integer, which is shorthand for an equal soft and hard limit, or an object with explicit ``soft`` and ``hard`` members. Either bound may be the literal string ``"unlimited"`` instead of an integer. Units are documented for each value separately.
+
+sandbox.rlimits.RLIMIT_AS (integer or object, optional)
+    Description: Specifies the maximum size, in bytes, of the component's total virtual address space.
+
+sandbox.rlimits.RLIMIT_CORE (integer or object, optional)
+    Description: Specifies the maximum size, in bytes, of a core dump file the component may produce; 0 disables core dumps.
+
+sandbox.rlimits.RLIMIT_CPU (integer or object, optional)
+    Description: Specifies the maximum amount of CPU time, in seconds, the component may accumulate over its entire lifetime.
+
+sandbox.rlimits.RLIMIT_DATA (integer or object, optional)
+    Description: Specifies the maximum size, in bytes, of the component's data segment.
+
+sandbox.rlimits.RLIMIT_FSIZE (integer or object, optional)
+    Description: Specifies the maximum size, in bytes, of a file the component may create. Note: This is currently not supported on QNX8 and always fails.
+
+sandbox.rlimits.RLIMIT_NOFILE (integer or object, optional)
+    Description: Specifies the highest file descriptor number the component may use, plus one.
+
+sandbox.rlimits.RLIMIT_STACK (integer or object, optional)
+    Description: Specifies the maximum size, in bytes, of the component's process stack; applied before the component's executable image is loaded.
 
 sandbox.affinity_mask (string, optional)
     Description: Specifies the affinity mask defining on which CPU cores the component may be scheduled, as a hexadecimal string prefixed with ``0x`` (e.g. ``"0x3"``). Bit 0 corresponds to core 0, bit 1 to core 1, and so on; up to 64 cores are supported. For example, ``"0x5"`` selects cores 0 and 2. If not configured, the component inherits the CPU affinity of the **Launch Manager** itself, i.e. no affinity system call is made on its behalf.
@@ -342,7 +342,6 @@ Beyond these core sections, several other crucial properties govern the overall 
 * The ``schema_version`` property ensures compatibility by indicating the schema version used for the configuration file.
 * The ``initial_run_target`` explicitly defines which **Run Target** the **Launch Manager** must activate upon startup.
 * The ``fallback_run_target`` provides a specialized **Run Target** to be activated when all other recovery attempts for normal **Run Targets** have been exhausted. This particular **Run Target** does not include a ``recovery_action`` property, as it represents the final state; if its activation also fails, the external watchdog will be triggered.
-* The ``watchdog`` property configures the external watchdog device used for monitoring the **Launch Manager** itself.
 * The ``alive_supervision`` property defines the global evaluation cycle parameters for monitoring processes launched by the **Launch Manager**.
 
 With this overview in mind, let us now examine each root configuration property in detail.
@@ -355,7 +354,7 @@ schema_version (integer, required)
 **Description:**
   Specifies the schema version number that the **Launch Manager** uses to determine how to parse and validate this configuration file.
 **Allowed Value:**
-  ``1``
+  ``2``
 
 .. _lm_conf_defaults_object_optional_:
 
@@ -382,10 +381,6 @@ run_target (object, optional)
 alive_supervision (object, optional)
     Description: Defines default alive supervision configuration values. These values are used unless a global ``alive_supervision`` configuration is explicitly specified at the root level of the configuration file.
     Reference: This property refers to the ``alive_supervision`` reusable type defined in this schema.
-
-watchdog (object, optional)
-    Description: Defines default watchdog configuration values. These values are applied to all watchdogs unless overridden in individual watchdog definitions.
-    Reference: This property refers to the ``watchdog`` reusable type defined in this schema.
 
 .. _lm_conf_components_object_optional_:
 
@@ -466,14 +461,6 @@ alive_supervision (object, optional)
     Description: Defines the global alive supervision configuration parameters used to monitor component health. If specified, this configuration will override any default values set in ``defaults.alive_supervision``.
     Reference: This property refers to the ``alive_supervision`` reusable type defined in this schema.
 
-.. _lm_conf_watchdog_object_optional_:
-
-watchdog (object, optional)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-**Description:** Defines the global external watchdog device configuration used by the **Launch Manager**. If specified, this configuration will override any default values set in ``defaults.watchdog``.
-**Reference:** This property refers to the ``watchdog`` reusable type defined in this schema.
-
 .. _lm_conf_default_values:
 
 Default values
@@ -483,7 +470,7 @@ The **Launch Manager** configuration extensively utilizes the concept of default
 
 To achieve this robust defaulting mechanism, the **Launch Manager** employs two distinct levels of default values:
 
-1. **User-Defined Defaults:** These are specified within the ``defaults`` section of the **Launch Manager** configuration. Users can define a set of configuration options here, which will be applied if those options are not provided at a more specific level within the configuration (e.g., within an individual component, a **Run Target**, or at the root level for properties like ``alive_supervision`` or ``watchdog``).
+1. **User-Defined Defaults:** These are specified within the ``defaults`` section of the **Launch Manager** configuration. Users can define a set of configuration options here, which will be applied if those options are not provided at a more specific level within the configuration (e.g., within an individual component, a **Run Target**, or at the root level for properties like ``alive_supervision``).
 2. **S-CORE Standard Defaults:** These represent a second tier of default values, provided by the S-CORE standard itself. The purpose of these defaults is to ensure a valid configuration value is available even if an option is entirely absent from both its specific definition and the user-defined ``defaults`` section.
 
 The S-CORE standard defaults are particularly beneficial during the development phase. They allow developers to concentrate on core tasks without needing to meticulously define every configuration option, as a functional default is guaranteed.
@@ -503,16 +490,6 @@ alive_supervision
   .. dropdown:: alive_supervision_defaults.json
 
      .. literalinclude:: default_values/alive_supervision_defaults.json
-        :language: json
-
-watchdog
-  Defines default values for ``watchdog`` properties.
-
-  Please note that an empty object (``{}``) for ``watchdog`` signifies that the **Launch Manager** will disable watchdog functionality by default.
-
-  .. dropdown:: watchdog_defaults.json
-
-     .. literalinclude:: default_values/watchdog_defaults.json
         :language: json
 
 run_target

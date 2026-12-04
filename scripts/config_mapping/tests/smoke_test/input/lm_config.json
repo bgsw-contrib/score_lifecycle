@@ -1,5 +1,5 @@
 {
-    "schema_version": 1,
+    "schema_version": 2,
     "defaults": {
         "deployment_config": {
             "ready_timeout_ms": 500,
@@ -10,15 +10,11 @@
                 "EMPTY_GLOBAL_ENV_VAR": ""
             },
             "bin_dir": "/opt",
-            "ready_recovery_action": {
-                "restart": {
-                    "number_of_attempts": 1,
-                    "delay_before_restart_ms": 500
-                }
-            },
+            "activation_attempts": 2,
+            "activation_retry_delay_ms": 0,
             "recovery_action": {
                 "switch_run_target": {
-                    "run_target": "Off"
+                    "run_target": "fallback_run_target"
                 }
             },
             "sandbox": {
@@ -28,8 +24,13 @@
                 "security_policy": "policy_name",
                 "scheduling_policy": "SCHED_OTHER",
                 "scheduling_priority": 0,
-                "max_memory_usage": 1024,
-                "max_cpu_usage": 75
+                "rlimits": {
+                    "RLIMIT_AS": 1024,
+                    "RLIMIT_CPU": {
+                        "soft": 75,
+                        "hard": "unlimited"
+                    }
+                }
             }
         },
         "component_properties": {
@@ -54,7 +55,7 @@
             "transition_timeout_ms": 5000,
             "recovery_action": {
                 "switch_run_target": {
-                    "run_target": "Off"
+                    "run_target": "fallback_run_target"
                 }
             }
         },
@@ -157,11 +158,5 @@
     },
     "alive_supervision" : {
         "evaluation_cycle_ms": 500
-    },
-    "watchdog": {
-        "device_file_path": "/dev/watchdog",
-        "max_timeout_ms": 2000,
-        "deactivate_on_shutdown": true,
-        "require_magic_close": false
     }
 }

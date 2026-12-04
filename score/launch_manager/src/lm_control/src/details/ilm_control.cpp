@@ -12,20 +12,21 @@
  ********************************************************************************/
 
 #include "score/mw/lifecycle/ilm_control.hpp"
+
 #include "score/mw/lifecycle/details/lm_control_impl.hpp"
+#include "score/mw/lifecycle/execution_error.h"
+
+// CreateLmControl<>() is instantiated here, so IWYU attributes the internals it uses to this file.
+// IWYU pragma: no_include "score/language/safecpp/scoped_function/details/allocator_aware_type_erasure_pointer.h"
+// IWYU pragma: no_include "score/language/safecpp/scoped_function/details/type_erasure_pointer.h"
+// IWYU pragma: no_include "score/mw/com/impl/com_error.h"
 
 namespace score::mw::lifecycle
 {
 
 score::Result<std::unique_ptr<ILmControl>> ILmControl::Create(std::string_view instance_specifier)
 {
-    auto instance = std::make_unique<internal::LmControlImpl>();
-    const auto init_result = instance->init(instance_specifier);
-    if (!init_result.has_value())
-    {
-        return score::MakeUnexpected<std::unique_ptr<ILmControl>>(init_result.error());
-    }
-    return instance;
+    return internal::CreateLmControl<>(instance_specifier);
 }
 
 }  // namespace score::mw::lifecycle

@@ -67,14 +67,14 @@ Drawbacks of the selected solution over classical external process monitoring:
 
 - Harder safety argumentation. The following chapter describes the issues and the possible solutions.
 
-Justification for the Decision
+Justification for the decision
 ------------------------------
 
 As the :term:`Health Monitor` is linked as part of the monitored application, it raises the following concerns
 with respect to safety:
 
-- How can it be ensured, that the monitored application does not interfere with the monitoring functionality?
-- How can it be ensured, that the :term:`Health Monitor` does not incorrectly report alive to the :term:`Launch Manager` when it has detected
+- How can it be ensured that the monitored application does not interfere with the monitoring functionality?
+- How can it be ensured that the :term:`Health Monitor` does not incorrectly report alive to the :term:`Launch Manager` when it has detected
   a supervision error?
 
 
@@ -83,14 +83,14 @@ These concerns are valid, but can be addressed using the following techniques:
 - Hiding of the internal data from the user:
     - For example, if the monitoring is implemented in a thread, the thread ID must not be exposed to the calling application.
     - Hide the implementation for example with the pImpl-approach
-- Protecting the memory of the library by using guard pages where the application memory is located, and protect it with mprotect()
-   - possibly with a help of a custom allocator
+- Protecting the memory of the library by using guard pages where the application memory is located, and protecting it with mprotect()
+   - possibly with the help of a custom allocator
 - Protecting the data with a checksum and possibly a sequence counter
    - The internal data of the library can be checksum'ed every operation cycle, and by adding for example, a sequence
      counter (or some more complex mathematical function), further checkpoints for detecting misbehavior can be implemented
 - Using a safe programming language, which does not allow a raw pointer access
-- Testing the application with Valgrid etc.
-- Redundant monitoring, if the self monitoring suggested before is not sufficient, a separate library can be implemented in a different memory location to detect sporadic corruption of the :term:`Health Monitors <Health Monitor>` memory location.
+- Testing the application with Valgrind etc.
+- Redundant monitoring, if the self monitoring suggested before is not sufficient, a separate library can be implemented in a different memory location to detect sporadic corruption of the :term:`Health Monitor's <Health Monitor>` memory location.
 
 Launch Manager starts processes on a thread pool
 ================================================
@@ -150,7 +150,7 @@ An alive supervision failure may therefore go undetected until the next polling 
 Configure the cycle time to balance the desired detection time against acceptable CPU load.
 
 
-Flatbuffer Configuration
+Flatbuffer configuration
 ========================
 
 .. dec_rec:: Flatbuffer Configuration
@@ -158,7 +158,7 @@ Flatbuffer Configuration
    :status: accepted
    :version: 1
    :context: Architecture
-   :decision: The Launch Manager uses binary configuration format to reduce startup time
+   :decision: The Launch Manager uses a binary configuration format to reduce startup time
    :consequences: Fast configuration loading
    :affects: comp__lifecycle_launch_manager
 
@@ -176,3 +176,173 @@ Consequences
 
 The Launch Manager configuration must first be compiled into a binary format for the target.
 Compared with a textual format such as JSON, the FlatBuffers binary configuration can be loaded faster, particularly for larger configuration files.
+
+
+Kill process after supervision failure
+======================================
+
+.. dec_rec:: Kill process after supervision failure
+   :id: dec_rec__lifecycle__kill_supervision_fail
+   :status: accepted
+   :version: 1
+   :context: Architecture
+   :decision: The Launch Manager terminates a process with SIGKILL when its alive supervision fails
+   :consequences: A process that failed supervision stops immediately, without a chance to clean up
+   :affects: comp__lifecycle_launch_manager
+
+Context
+-------
+
+The Launch Manager can start processes with alive supervision.
+A supervised process must send alive notifications at the configured frequency.
+If it does not, its alive supervision fails and the Launch Manager initiates a recovery action.
+
+Unlike a crashed process, a process that fails alive supervision is still running.
+Its state is unknown: it may be hanging, stuck in a loop, or otherwise malfunctioning.
+It keeps running until the Launch Manager terminates it.
+
+Options Considered
+------------------
+
+Option A: Send SIGTERM, then SIGKILL after the shutdown timeout
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pros:
+
+* Consistent with the regular shutdown of a process.
+* The process can clean up before it exits.
+
+Cons:
+
+* In the worst case, the process keeps running in an unknown and possibly unsafe state for the full shutdown timeout before it is killed.
+* A process that failed supervision may not be able to handle SIGTERM correctly, so the timeout is likely to expire anyway.
+
+Option B: Send SIGKILL immediately
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pros:
+
+* The process stops as soon as the supervision failure is detected and cannot continue running in an unsafe state.
+* Recovery can start without waiting for the shutdown timeout.
+
+Cons:
+
+* The process cannot clean up, for example by persisting data or closing communication channels.
+
+Decision
+--------
+
+Option B: Send SIGKILL immediately.
+
+A process that failed supervision cannot be trusted to shut down correctly.
+Stopping it immediately is safer than letting it run for the duration of the shutdown timeout.
+
+Consequences
+------------
+
+The Launch Manager kills a process as soon as it detects a supervision failure.
+Applications must not rely on a graceful shutdown after a supervision failure.
+Data that has to survive such a failure must be persisted during normal operation.
+
+
+Launch Manager uses posix_spawn() to start processes on QNX
+===========================================================
+
+.. dec_rec:: posix_spawn on QNX
+   :id: dec_rec__lifecycle__posix_spawn
+   :status: accepted
+   :version: 1
+   :context: Architecture
+   :decision: The Launch Manager uses posix_spawn() to start processes on QNX
+   :consequences: Faster process starts on QNX, separate QNX and Linux implementations behind a common OSAL interface
+   :affects: comp__lifecycle_launch_manager
+
+Context
+-------
+
+The Launch Manager starts the processes of the system, which may include all processes during the startup of the machine.
+The time needed to start a process directly adds to the startup time, so starting processes has to be efficient.
+
+Before a new process executes its first instruction, the Launch Manager has to apply the configured attributes,
+e.g. user and group IDs, supplementary groups, scheduling policy and priority, CPU affinity, resource limits,
+working directory and process group.
+
+At the time of the decision the Launch Manager uses fork()+execve() for both Linux and QNX for process start.
+
+Options Considered
+------------------
+
+Option A: Continue using fork() + execve() on QNX and Linux
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pros:
+
+* One implementation for both platforms
+* fork() is cheap on Linux due to copy-on-write
+* All attributes can be applied in the child process between fork() and execve()
+
+Cons:
+
+* fork() is considerably slower than posix_spawn() on QNX
+* The code between fork() and execve() must only call async-signal-safe functions, which is difficult to guarantee
+
+Option B: Use posix_spawn() on QNX and Linux
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pros:
+
+* posix_spawn() is considerably faster than fork() on QNX
+* No code runs in the child process between process creation and execution of the new program
+
+Cons:
+
+* The POSIX standard posix_spawn() cannot set most of the required attributes, e.g. user and group IDs,
+  supplementary groups, CPU affinity and resource limits.
+  QNX closes this gap with platform-specific extensions, Linux does not.
+* Linux provides no way to start the process held, so the missing attributes cannot be applied afterwards
+  before the new program runs.
+  On Linux, a helper process would be required that sets the missing attributes before the new program runs.
+
+Option C: Use posix_spawn() on QNX and fork() + execve() on Linux
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pros:
+
+* Fast process starts on QNX using posix_spawn() and its QNX-specific extensions
+* Fast process starts on Linux using fork() + execve()
+* All required attributes can be applied on both platforms
+
+Cons:
+
+* Two implementations to maintain, one for QNX and one for Linux
+* On Linux, the code between fork() and execve() must only call async-signal-safe functions,
+  which is difficult to guarantee
+
+Evaluation
+----------
+
+Option A is ruled out, because the performance penalty of fork() on QNX is too high.
+
+Option B is ruled out, because posix_spawn() on Linux cannot apply the required process attributes.
+
+Option C provides the best performance on both platforms and supports all required attributes.
+
+Decision
+--------
+
+Option C: The Launch Manager uses posix_spawn() to start processes on QNX-only.
+We accept the platform-specific implementations in exchange for the best performance on both platforms.
+
+Different alterantives for Linux other than fork()+execve() have not been evaluated here.
+
+See :ref:`lm_fork_vs_posix_spawn` for a detailed comparison of the observable differences
+between fork() + execve() and posix_spawn() on QNX.
+
+Consequences
+------------
+
+Processes are started differently on QNX and Linux.
+The difference is hidden behind a common interface in the OSAL layer of the Launch Manager,
+so the rest of the Launch Manager is not affected.
+
+

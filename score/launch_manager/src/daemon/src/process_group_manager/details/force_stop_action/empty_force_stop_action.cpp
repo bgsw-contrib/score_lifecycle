@@ -12,13 +12,14 @@
  ********************************************************************************/
 
 #include "score/mw/launch_manager/process_group_manager/details/force_stop_action/empty_force_stop_action.hpp"
+#include <score/stop_token.hpp>
 
 namespace score::mw::lifecycle::internal
 {
 
-Result<IComponent::RequestState> EmptyForceStopAction::forceStop(cpp::stop_token stop_token, const Handle&) const
+Result<IComponent::RequestResult> EmptyForceStopAction::forceStop(cpp::stop_token, const Handle&) const
 {
-    return IComponent::RequestState::kSuccess;
+    return IComponent::RequestResult::kSuccess;
 }
 
 }  // namespace score::mw::lifecycle::internal

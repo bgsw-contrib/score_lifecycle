@@ -14,6 +14,9 @@
 #include "score/mw/launch_manager/process_group_manager/details/force_stop_action/process_force_stop_action.hpp"
 #include "score/mw/launch_manager/osal/return_types.hpp"
 #include "score/mw/lifecycle/execution_error.h"
+#include <score/assert.hpp>
+#include <score/stop_token.hpp>
+#include <variant>
 
 namespace score::mw::lifecycle::internal
 {
@@ -22,8 +25,9 @@ ProcessForceStopAction::ProcessForceStopAction(osal::IProcess& launcher) : launc
 {
 }
 
-Result<IComponent::RequestState> ProcessForceStopAction::forceStop(cpp::stop_token stop_token, const Handle& handle)
-    const
+Result<IComponent::RequestResult> ProcessForceStopAction::forceStop(
+    cpp::stop_token /*stop_token*/,
+    const Handle& handle) const
 {
     const ProcessHandle* const process = std::get_if<ProcessHandle>(&handle);
     SCORE_LANGUAGE_FUTURECPP_ASSERT_MESSAGE(
@@ -31,14 +35,14 @@ Result<IComponent::RequestState> ProcessForceStopAction::forceStop(cpp::stop_tok
 
     if (process->pid == -1)
     {
-        return IComponent::RequestState::kSuccess;
+        return IComponent::RequestResult::kSuccess;
     }
 
     const osal::OsalReturnType result = launcher_.forceTermination(process->pid);
 
     if (result == osal::OsalReturnType::kSuccess)
     {
-        return IComponent::RequestState::kWaiting;
+        return IComponent::RequestResult::kSuccess;
     }
 
     return MakeUnexpected(ExecErrc::kGeneralError);

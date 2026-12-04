@@ -12,7 +12,14 @@
  ********************************************************************************/
 
 #include "score/mw/launch_manager/process_group_manager/details/process_monitor.hpp"
+#include "score/mw/launch_manager/common/identifier_hash.hpp"
 #include "score/mw/launch_manager/common/log.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/component_event.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/component_task.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/icomponent.hpp"
+#include <score/assert.hpp>
+#include <score/stop_token.hpp>
+#include <functional>
 
 namespace score::mw::lifecycle::internal
 {
@@ -27,19 +34,20 @@ void ProcessMonitor::doWork(ComponentTask&& task)
 {
     auto run_task = [&]() {
         auto& component = task.component.get();
-        IComponent::RequestResult result;
 
         switch (task.type)
         {
             case ComponentTaskType::kActivate:
-                result = component.activate(task.stop_token);
+                return component.activate(task.stop_token);
                 break;
             case ComponentTaskType::kDeactivate:
-                result = component.deactivate(task.stop_token);
+                return component.deactivate(task.stop_token);
+                break;
+            case ComponentTaskType::kRecover:
+                return component.recover(task.stop_token);
                 break;
         }
-
-        return result;
+        SCORE_LANGUAGE_FUTURECPP_UNREACHABLE();
     };
 
     auto handle_success = [&]() {
@@ -54,6 +62,9 @@ void ProcessMonitor::doWork(ComponentTask&& task)
             case ComponentTaskType::kDeactivate:
                 push_res = event_queue_.push(DeactivationComplete{node_identifier});
                 break;
+            case ComponentTaskType::kRecover:
+                push_res = event_queue_.push(ComponentRecoverySuccessful{node_identifier});
+                break;
         }
 
         if (!push_res)
@@ -62,7 +73,7 @@ void ProcessMonitor::doWork(ComponentTask&& task)
         }
     };
 
-    auto handle_failure = [&](IComponent::ComponentError& error) {
+    auto handle_failure = [&](IComponent::RequestResult error) {
         const IdentifierHash node_identifier = task.component.get().getIdentifier();
 
         switch (task.type)
@@ -74,17 +85,28 @@ void ProcessMonitor::doWork(ComponentTask&& task)
                 }
                 break;
             case ComponentTaskType::kDeactivate:
+                // TODO: Report a dedicated failure event once the graph can handle it. Until then, the
+                //       deactivation is reported as complete, so that the graph's job accounting finishes.
+                LM_LOG_ERROR() << "Deactivation of component" << node_identifier
+                               << "failed, the resource may still be running";
+                if (!event_queue_.push(DeactivationComplete{node_identifier}))
+                {
+                    LM_LOG_ERROR() << "Failed to send deactivation complete event to event queue!";
+                }
                 break;
-        }
-    };
-
-    auto handle_state = [&](IComponent::RequestState& state) {
-        switch (state)
-        {
-            case IComponent::RequestState::kSuccess:
-                handle_success();
-                break;
-            case IComponent::RequestState::kWaiting:
+            case ComponentTaskType::kRecover:
+                // A recovery that failed because it was cancelled is not a recovery failure.
+                if (task.stop_token.stop_requested())
+                {
+                    if (!event_queue_.push(JobSkipped{node_identifier}))
+                    {
+                        LM_LOG_ERROR() << "Failed to send job skipped event to event queue!";
+                    }
+                }
+                else if (!event_queue_.push(ComponentRecoveryFailed{node_identifier, error}))
+                {
+                    LM_LOG_ERROR() << "Failed to send recovery failed event to event queue!";
+                }
                 break;
         }
     };
@@ -98,29 +120,30 @@ void ProcessMonitor::doWork(ComponentTask&& task)
         return;
     }
 
-    auto result = run_task();
+    const IComponent::RequestResult result = run_task();
 
-    if (result.has_value())
+    switch (result)
     {
-        handle_state(result.value());
-    }
-    else
-    {
-        handle_failure(result.error());
+        case IComponent::RequestResult::kSuccess:
+            handle_success();
+            break;
+        case IComponent::RequestResult::kTimeout:
+        case IComponent::RequestResult::kFailure:
+            handle_failure(result);
+            break;
     }
 }
 
-void ProcessMonitor::terminated(IComponent& component, int32_t status)
+void ProcessMonitor::terminated(IComponent& component, const Handle& terminated, int32_t status)
 {
-    auto res = component.tryHandleTermination(status);
     bool push_res = true;
-    if (!res.has_value())
+    switch (component.tryHandleTermination(terminated, status))
     {
-        push_res = event_queue_.push(UnexpectedTermination{component.getIdentifier(), res.error()});
-    }
-    else if (res.value() != IComponent::RequestState::kWaiting)
-    {
-        push_res = event_queue_.push(ActivationSuccessful{component.getIdentifier()});
+        case IComponent::TerminationResult::kFailure:
+            push_res = event_queue_.push(UnexpectedTermination{component.getIdentifier()});
+            break;
+        case IComponent::TerminationResult::kIgnore:
+            break;
     }
 
     if (!push_res)

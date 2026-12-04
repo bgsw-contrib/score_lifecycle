@@ -1,5 +1,5 @@
 {
-    "schema_version": 1,
+    "schema_version": 2,
     "defaults": {
         "deployment_config": {
             "ready_timeout_ms": 1000,
@@ -11,12 +11,8 @@
             },
             "bin_dir": "/opt/apps",
             "working_dir": "/var/run/apps",
-            "ready_recovery_action": {
-                "restart": {
-                    "number_of_attempts": 3,
-                    "delay_before_restart_ms": 1000
-                }
-            },
+            "activation_attempts": 4,
+            "activation_retry_delay_ms": 100,
             "recovery_action": {
                 "switch_run_target": {
                     "run_target": "fallback_run_target"
@@ -29,8 +25,10 @@
                 "security_policy": "apparmor_profile",
                 "scheduling_policy": "SCHED_FIFO",
                 "scheduling_priority": 50,
-                "max_memory_usage": 536870912,
-                "max_cpu_usage": 80,
+                "rlimits": {
+                    "RLIMIT_AS": 536870912,
+                    "RLIMIT_CPU": 80
+                },
                 "affinity_mask": "0x3"
             }
         },
@@ -64,12 +62,6 @@
         },
         "alive_supervision": {
             "evaluation_cycle_ms": 500
-        },
-        "watchdog": {
-            "device_file_path": "/dev/watchdog0",
-            "max_timeout_ms": 10000,
-            "deactivate_on_shutdown": false,
-            "require_magic_close": true
         }
     },
     "components": {
@@ -97,12 +89,8 @@
                 },
                 "bin_dir": "/opt/apps/a",
                 "working_dir": "/var/run/a",
-                "ready_recovery_action": {
-                    "restart": {
-                        "number_of_attempts": 254,
-                        "delay_before_restart_ms": 500
-                    }
-                },
+                "activation_attempts": 255,
+                "activation_retry_delay_ms": 500,
                 "recovery_action": {
                     "switch_run_target": {
                         "run_target": "fallback_run_target"
@@ -115,8 +103,17 @@
                     "security_policy": "apparmor_a",
                     "scheduling_policy": "SCHED_RR",
                     "scheduling_priority": 75,
-                    "max_memory_usage": 268435456,
-                    "max_cpu_usage": 50
+                    "rlimits": {
+                        "RLIMIT_AS": {
+                            "soft": 268435456,
+                            "hard": 268435456
+                        },
+                        "RLIMIT_CORE": 0,
+                        "RLIMIT_NOFILE": {
+                            "soft": 1024,
+                            "hard": "unlimited"
+                        }
+                    }
                 }
             }
         },
@@ -137,6 +134,9 @@
             },
             "deployment_config": {
                 "bin_dir": "/opt/apps/b",
+                "recovery_action": {
+                    "restart": {}
+                },
                 "sandbox": {
                     "uid": 1002,
                     "gid": 1002,
@@ -232,11 +232,5 @@
     },
     "alive_supervision": {
         "evaluation_cycle_ms": 250
-    },
-    "watchdog": {
-        "device_file_path": "/dev/watchdog",
-        "max_timeout_ms": 2000,
-        "deactivate_on_shutdown": true,
-        "require_magic_close": false
     }
 }

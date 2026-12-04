@@ -12,7 +12,7 @@
 # *******************************************************************************
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
-load("@score_baselibs//:bazel/unit_tests.bzl", "cc_gtest_unit_test")
+load("//tests/utils/bazel:unit_test.bzl", "cc_gtest_unit_test")
 
 cc_library(
     name = "tag",
@@ -46,6 +46,7 @@ cc_library(
         "//score/health_monitor/src/cpp/details:thread",
         "//score/health_monitor/src/cpp/heartbeat:heartbeat_monitor",
         "//score/health_monitor/src/cpp/logic:logic_monitor",
+        "@score_baselibs//score/language/futurecpp",
     ],
 )
 
@@ -100,8 +101,7 @@ cc_gtest_unit_test(
         "@platforms//os:qnx": ["-lsocket"],
         "@platforms//os:linux": [],
     }),
-    tags = ["no-tsan"],
-    target_compatible_with = select({
+    target_compatible_with = ["@score_cpp_policies//sanitizers/constraints:no_tsan"] + select({
         "//config:unit_qemu": [],
         "//config:unit_host": [],
         "//conditions:default": ["@platforms//:incompatible"],

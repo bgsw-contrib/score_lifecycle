@@ -24,9 +24,17 @@ class MockComponent : public IComponent
   public:
     MOCK_METHOD(RequestResult, activate, (score::cpp::stop_token stop_token), (override));
     MOCK_METHOD(RequestResult, deactivate, (score::cpp::stop_token stop_token), (override));
-    MOCK_METHOD(RequestResult, tryHandleTermination, (int32_t status), (override));
+    MOCK_METHOD(TerminationResult, tryHandleTermination, (const Handle& terminated, int32_t status), (override));
     MOCK_METHOD(IdentifierHash, getIdentifier, (), (override, const));
     MOCK_METHOD(bool, active, (), (override, const));
+    MOCK_METHOD(const std::optional<configuration::RecoveryAction>&, getRecoveryAction, (), (override, const));
+    MOCK_METHOD(RequestResult, recover, (score::cpp::stop_token stop_token), (override));
+};
+
+class MockSupervisedComponent : public MockComponent
+{
+  public:
+    MOCK_METHOD(void, handleSupervisionFailure, (std::chrono::nanoseconds failure_timestamp), (override));
 };
 
 }  // namespace score::mw::lifecycle::internal

@@ -12,8 +12,6 @@
  ********************************************************************************/
 #include "score/mw/launch_manager/configuration/config.hpp"
 
-#include <score/assert.hpp>
-
 #include <utility>
 
 namespace score::mw::lifecycle::internal::configuration
@@ -21,19 +19,8 @@ namespace score::mw::lifecycle::internal::configuration
 
 // --- Config ---
 
-Config::Config(
-    std::vector<ComponentConfig> components,
-    std::vector<RunTargetConfig> run_targets,
-    std::string initial_run_target,
-    FallbackRunTargetConfig fallback_run_target,
-    AliveSupervisionConfig alive_supervision,
-    std::optional<WatchdogConfig> watchdog)
-    : components_{std::move(components)},
-      run_targets_{std::move(run_targets)},
-      initial_run_target_{std::move(initial_run_target)},
-      fallback_run_target_{std::move(fallback_run_target)},
-      alive_supervision_{std::move(alive_supervision)},
-      watchdog_{std::move(watchdog)}
+Config::Config(GraphConfig graph, AliveSupervisionConfig alive_supervision)
+    : graph_{std::move(graph)}, alive_supervision_{alive_supervision}
 {
 }
 
@@ -67,41 +54,20 @@ ConfigBuilder& ConfigBuilder::setAliveSupervision(AliveSupervisionConfig alive_s
     return *this;
 }
 
-ConfigBuilder& ConfigBuilder::setWatchdog(WatchdogConfig watchdog)
-{
-    watchdog_ = std::move(watchdog);
-    return *this;
-}
-
 Config ConfigBuilder::build()
 {
     return Config(
-        std::move(components_),
-        std::move(run_targets_),
-        std::move(initial_run_target_),
-        std::move(fallback_run_target_),
-        std::move(alive_supervision_),
-        std::move(watchdog_));
+        GraphConfig{
+            std::move(components_),
+            std::move(run_targets_),
+            std::move(fallback_run_target_),
+            std::move(initial_run_target_)},
+        std::move(alive_supervision_));
 }
 
-const std::vector<ComponentConfig>& Config::components() const
+const GraphConfig& Config::graph() const
 {
-    return components_;
-}
-
-const std::vector<RunTargetConfig>& Config::runTargets() const
-{
-    return run_targets_;
-}
-
-std::string_view Config::initialRunTarget() const
-{
-    return initial_run_target_;
-}
-
-const FallbackRunTargetConfig& Config::fallbackRunTarget() const
-{
-    return fallback_run_target_;
+    return graph_;
 }
 
 const AliveSupervisionConfig& Config::aliveSupervision() const
@@ -109,39 +75,14 @@ const AliveSupervisionConfig& Config::aliveSupervision() const
     return alive_supervision_;
 }
 
-const std::optional<WatchdogConfig>& Config::watchdog() const
+GraphConfig Config::takeGraph()
 {
-    return watchdog_;
-}
-
-std::vector<ComponentConfig> Config::takeComponents()
-{
-    return std::move(components_);
-}
-
-std::vector<RunTargetConfig> Config::takeRunTargets()
-{
-    return std::move(run_targets_);
-}
-
-std::string Config::takeInitialRunTarget()
-{
-    return std::move(initial_run_target_);
-}
-
-FallbackRunTargetConfig Config::takeFallbackRunTarget()
-{
-    return std::move(fallback_run_target_);
+    return std::move(graph_);
 }
 
 AliveSupervisionConfig Config::takeAliveSupervision()
 {
     return std::move(alive_supervision_);
-}
-
-std::optional<WatchdogConfig> Config::takeWatchdog()
-{
-    return std::move(watchdog_);
 }
 
 }  // namespace score::mw::lifecycle::internal::configuration

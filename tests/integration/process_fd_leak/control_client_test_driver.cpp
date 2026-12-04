@@ -19,7 +19,8 @@
 
 #include "common.hpp"
 #include "get_fds.hpp"
-#include "tests/utils/test_helper/test_helper.hpp"
+#include "score/mw/launch_manager/osal/ipc_comms.hpp"
+#include "tests/utils/test_helper/test_runner.hpp"
 #include <score/mw/lifecycle/ilm_control.hpp>
 #include <score/mw/lifecycle/report_running.h>
 
@@ -34,7 +35,7 @@ TEST(ControlClientFDs, FindOpenFDs)
     TEST_STEP("Before Running")
     {
         auto open_fds = get_fds();
-        EXPECT_TRUE(filter_fd(open_fds, std::regex("/dev/shm/ipc_shared_mem[0-9]+")));
+        EXPECT_TRUE(filter_fd(open_fds, score::mw::lifecycle::internal::osal::IpcCommsSync::sync_fd));
         std::ostringstream oss;
         oss << open_fds;
         EXPECT_TRUE(open_fds.empty()) << "Found open files!\n" << oss.str();
@@ -77,9 +78,10 @@ int main(int argc, char** argv)
 
     // test end is signalled in the test so that we block to wait for other
     // procs to finish
-    TestRunner runner{__FILE__, TerminationBehavior::kWait, TerminationNotification::kNone};
+    TestRunner::Init();
 
-    const auto result = runner.RunTests();
+    const auto result = TestRunner::RunTests();
+    TestRunner::WaitForTermination();
 
     return result;
 }

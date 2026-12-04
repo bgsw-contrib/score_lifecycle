@@ -26,7 +26,7 @@ Feature Architecture
 Overview
 --------
 
-A brief overview of Lifecycle is described :need:`doc__lifecycle`.
+A brief overview of Lifecycle is described in :need:`doc__lifecycle`.
 
 Description
 -----------
@@ -38,6 +38,8 @@ The concept is based on 2 major components:
 
 * **Health Monitor**: Provides process local monitoring functionalities such as
   deadline monitoring and logical program flow monitoring
+
+Both components provide their application APIs in C++ and Rust.
 
 
 Rationale Behind Architecture Decomposition
@@ -57,10 +59,11 @@ Feature Decomposition
    :id: feat_arc_sta__lifecycle__static_view_arch
    :security: YES
    :safety: ASIL_B
-   :status: valid
+   :status: valid_inspected
    :version: 1
    :fulfils: feat_req__lifecycle__launch_support[version==1],
-             feat_req__lifecycle__logging_support[version==1]
+             feat_req__lifecycle__logging_support[version==1],
+             feat_req__lifecycle__prog_lang[version==1]
    :includes: logic_arc_int__lifecycle__lifecycle_if[version==1],
               logic_arc_int__lifecycle__alive_if[version==1],
               logic_arc_int__lifecycle__controlif[version==1],
@@ -87,7 +90,7 @@ Configuration Structure
    :id: feat_arc_sta__lifecycle__cfg_params_static
    :security: YES
    :safety: ASIL_B
-   :status: valid
+   :status: valid_inspected
    :version: 1
    :fulfils: feat_req__lifecycle__component_group_config[version==1],
              feat_req__lifecycle__run_target_support[version==1],

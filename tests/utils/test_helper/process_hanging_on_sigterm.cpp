@@ -18,6 +18,7 @@
 #include <string_view>
 
 #include "tests/utils/test_helper/test_helper.hpp"
+#include "tests/utils/test_helper/test_runner.hpp"
 #include <score/mw/lifecycle/report_running.h>
 
 namespace
@@ -25,7 +26,7 @@ namespace
 /// @brief How long the process stalls while being terminated.
 /// Must be smaller than the configured shutdown_timeout_ms so the
 /// process still exits gracefully.
-constexpr unsigned int kTerminationDelaySeconds = 2U;
+constexpr unsigned int kTerminationDelaySeconds = 3U;
 
 /// @return "<PROCESSIDENTIFIER>_<suffix>", or just <suffix> if PROCESSIDENTIFIER is
 /// unset. Keeps signal files distinct when this shared binary is deployed as several
@@ -50,14 +51,11 @@ TEST(ProcessHangingOnSigterm, StallsDuringTermination)
         score::mw::lifecycle::report_running();
     }
 
-    while (!TestRunner::exitRequested)
-    {
-        pause();
-    }
+    TestRunner::WaitForTermination();
 
     TEST_STEP("Stall during termination to keep the run-target switch in progress")
     {
-        EXPECT_EQ(kill(getppid(), SIGTERM), 0);
+        TestRunner::EndTest();
         static_cast<void>(sleep(kTerminationDelaySeconds));
     }
 }
@@ -68,5 +66,6 @@ int main()
     // shared binary don't collide.
     const char* process_id = std::getenv("PROCESSIDENTIFIER");
     const std::string xml_name = process_id ? std::string{process_id} : __FILE__;
-    return TestRunner(xml_name).RunTests();
+    TestRunner::Init(xml_name.c_str());
+    return TestRunner::RunTests();
 }

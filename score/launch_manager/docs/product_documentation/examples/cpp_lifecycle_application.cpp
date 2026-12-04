@@ -11,16 +11,17 @@
  * SPDX-License-Identifier: Apache-2.0
  ********************************************************************************/
 
-#include <cstdlib>
-
 #include <score/mw/lifecycle/application.h>
 #include <score/mw/lifecycle/runapplication.h>
+#include <score/stop_token.hpp>
+#include <cstdint>
+#include <cstdlib>
 
 class LifecycleApp final : public score::mw::lifecycle::Application
 {
   public:
     // called before the process reports Running to the Launch Manager
-    std::int32_t Initialize(const score::mw::lifecycle::ApplicationContext& appCtx) override
+    std::int32_t Initialize(const score::mw::lifecycle::ApplicationContext& /*appCtx*/) override
     {
         // read arguments and set up resources here
         return EXIT_SUCCESS;

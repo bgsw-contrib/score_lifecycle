@@ -11,6 +11,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # *******************************************************************************
 load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//tests/utils/bazel:unit_test.bzl", "lm_cc_test")
 
 cc_library(
     name = "ipc_if",
@@ -25,10 +26,10 @@ cc_library(
         "//score/launch_manager/src/alive:__subpackages__",
         "//score/launch_manager/src/daemon/src/alive_monitor:__subpackages__",
     ],
-    deps = [":ipc_impl"] + select({
-        "@platforms//os:qnx": [],
-        "@platforms//os:linux": ["//externals/acl"],
-    }),
+    deps = [
+        ":ipc_impl",
+        "@score_baselibs//score/os/utils/acl",
+    ],
     alwayslink = True,
 )
 
@@ -39,9 +40,37 @@ cc_library(
         "socket.hpp",
     ],
     include_prefix = "score/mw/launch_manager/alive_monitor/details/ipc",
+    linkopts = select({
+        "@platforms//os:qnx": [
+            "-lsocket",
+        ],
+        "@platforms//os:linux": [
+            "-lrt",
+        ],
+    }),
     strip_include_prefix = "/score/launch_manager/src/daemon/src/alive_monitor/details/ipc",
     visibility = [
         "//examples/control_application:__pkg__",
         "//score/launch_manager/src/daemon/src/alive_monitor/details/ifexm:__pkg__",
+    ],
+)
+
+lm_cc_test(
+    name = "ipc_server_UT",
+    srcs = ["IpcServer_UT.cpp"],
+    deps = [
+        ":ipc_if",
+        "@googletest//:gtest_main",
+        "@score_baselibs//score/os/utils/acl",
+        "@score_baselibs//score/os/utils/acl:mock",
+    ],
+)
+
+lm_cc_test(
+    name = "ringbuffer_UT",
+    srcs = ["ringbuffer_UT.cpp"],
+    deps = [
+        ":ipc_impl",
+        "@googletest//:gtest_main",
     ],
 )

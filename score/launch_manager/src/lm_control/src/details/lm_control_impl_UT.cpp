@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -256,6 +257,13 @@ class LmControlUT : public ::testing::Test
         find_handler_(score::mw::com::ServiceHandleContainer<FakeHandle>{FakeHandle{}}, FakeFindHandle{});
     }
 
+    /// @brief Simulate mw::com notifying that the service went away.
+    void DisconnectService()
+    {
+        ASSERT_TRUE(find_handler_) << "StartFindService was never called";
+        find_handler_(score::mw::com::ServiceHandleContainer<FakeHandle>{}, FakeFindHandle{});
+    }
+
     /// @brief Build a successfully-constructed (but not yet connected) SUT.
     std::unique_ptr<LmControlImplType> MakeLmControl()
     {
@@ -391,6 +399,42 @@ TEST_F(LmControlUT, DiscoveryCreatesProxySubscribesAndSetsHandler)
     EXPECT_TRUE(receive_handler_);
 }
 
+TEST_F(LmControlUT, WaitForConnectionTimesOut)
+{
+    RecordProperty(
+        "Description",
+        "wait_for_connection returns kCommunicationError on timeout and when stopped via the stop token, and "
+        "succeeds once the service has been discovered.");
+
+    auto impl = MakeLmControl();
+    ILmControl* const sut = impl.get();
+
+    auto timed_out = sut->wait_for_connection(std::chrono::milliseconds(1));
+    ASSERT_FALSE(timed_out.has_value());
+    EXPECT_EQ(timed_out.error(), ExecErrc::kCommunicationError);
+}
+
+TEST_F(LmControlUT, WaitForConnectionStops)
+{
+    auto impl = MakeLmControl();
+    ILmControl* const sut = impl.get();
+
+    score::cpp::stop_source stop_source;
+    stop_source.request_stop();
+    auto stopped = sut->wait_for_connection(std::chrono::hours(1), stop_source.get_token());
+    ASSERT_FALSE(stopped.has_value());
+    EXPECT_EQ(stopped.error(), ExecErrc::kCommunicationError);
+}
+
+TEST_F(LmControlUT, WaitForConnectionWorks)
+{
+    auto impl = MakeLmControl();
+    ILmControl* const sut = impl.get();
+
+    ConnectService();
+    EXPECT_TRUE(sut->wait_for_connection(std::chrono::milliseconds(1)).has_value());
+}
+
 TEST_F(LmControlUT, EmptyHandlesAreIgnored)
 {
     RecordProperty(
@@ -452,6 +496,52 @@ TEST_F(LmControlUT, DiscoveryCallbackAfterDestructionIsANoOp)
 
     // mw::com may still dispatch here - StopFindService() does not wait for an in-flight callback.
     find_handler_(score::mw::com::ServiceHandleContainer<FakeHandle>{FakeHandle{}}, FakeFindHandle{});
+}
+
+TEST_F(LmControlUT, ServiceWentAwayDisconnectsInstanceAndUnsubscribes)
+{
+    RecordProperty(
+        "Description",
+        "When the Launch Manager service goes away (empty handles container), the instance un-subscribes "
+        "and subsequent method calls return kCommunicationError.");
+
+    auto sut = MakeConnected();
+    ASSERT_TRUE(sut->get_active_run_target().has_value());
+
+    EXPECT_CALL(mock_, Unsubscribe()).Times(1);
+
+    DisconnectService();
+
+    auto get = sut->get_active_run_target();
+    ASSERT_FALSE(get.has_value());
+    EXPECT_EQ(get.error(), ExecErrc::kCommunicationError);
+}
+
+TEST_F(LmControlUT, ServiceWentAwayAllowsReconnectionWhenServiceReturns)
+{
+    RecordProperty(
+        "Description",
+        "When the Launch Manager service terminates and then reappears, the client reconnects cleanly, "
+        "re-creates proxy, re-subscribes, and methods succeed again.");
+
+    auto sut = MakeConnected();
+    ASSERT_TRUE(sut->get_active_run_target().has_value());
+
+    // Expect Unsubscribe once on disconnect, and once on final destruction of the reconnected proxy
+    EXPECT_CALL(mock_, Unsubscribe()).Times(2);
+    DisconnectService();
+
+    auto get_disconnected = sut->get_active_run_target();
+    ASSERT_FALSE(get_disconnected.has_value());
+    EXPECT_EQ(get_disconnected.error(), ExecErrc::kCommunicationError);
+
+    // Service comes back up: expects new proxy creation and subscription
+    EXPECT_CALL(mock_, CreateProxy()).Times(1);
+    EXPECT_CALL(mock_, Subscribe(_)).Times(1);
+    EXPECT_CALL(mock_, SetReceiveHandler(_)).Times(1);
+
+    ConnectService();
+    EXPECT_TRUE(sut->get_active_run_target().has_value());
 }
 
 TEST_F(LmControlUT, SubscribeFailureLeavesInstanceDisconnected)
@@ -635,6 +725,36 @@ TEST_F(LmControlUT, RegisterEmptyCallbackRejected)
     auto result = sut->register_run_target_activation_callback(nullptr);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ExecErrc::kInvalidArguments);
+}
+
+TEST_F(LmControlUT, CallbackRegisteredBeforeConnectionIsUsedOnceConnected)
+{
+    RecordProperty(
+        "Description",
+        "Registering an activation callback before the service is discovered succeeds without reading samples, "
+        "and the callback receives activation results once connected.");
+
+    auto sut = MakeLmControl();
+
+    std::optional<RunTargetName> name{};
+    EXPECT_CALL(mock_, GetNewSamples(_)).Times(0);
+    ASSERT_TRUE(sut->register_run_target_activation_callback([&](RunTargetActivationSource, RunTargetName n) {
+                       name = n;
+                   })
+                    .has_value());
+    ::testing::Mock::VerifyAndClearExpectations(&mock_);
+
+    ConnectService();
+
+    EXPECT_CALL(mock_, GetNewSamples(_)).WillOnce(Invoke([](std::size_t) {
+        return score::Result<std::vector<ActivationResult>>{MakeSamples({"Running"})};
+    }));
+
+    ASSERT_TRUE(receive_handler_);
+    receive_handler_();
+
+    ASSERT_TRUE(name.has_value());
+    EXPECT_EQ(name.value(), "Running");
 }
 
 TEST_F(LmControlUT, ActivationResultInvokesRegisteredCallback)
@@ -856,6 +976,85 @@ TEST_F(LmControlUT, LatestRegisteredCallbackWins)
 
     EXPECT_EQ(first_calls, 0);
     EXPECT_EQ(second_calls, 1);
+}
+
+class LmControlWaitForConnectionTest : public LmControlUT
+{
+};
+
+TEST_F(LmControlWaitForConnectionTest, ConfirmsNotificationRegistrationBeforeCallbackDrains)
+{
+    RecordProperty(
+        "Description",
+        "Once connected run wait_for_connection."
+        "Registering the callback afterwards reads the pending activation results."
+        "Sample sent before the registration took effect (no notification) is therefore still delivered.");
+
+    auto sut = MakeLmControl();
+    ConnectService();
+
+    EXPECT_CALL(mock_, GetActiveRunTarget())
+        .WillOnce(Return(score::Result<GetActiveRunTargetResponse>{Available(RunTargetName{"Startup"})}));
+    EXPECT_CALL(mock_, GetNewSamples(_)).Times(0);
+
+    ILmControl& lm_control = *sut;
+    ASSERT_TRUE(lm_control.wait_for_connection(std::chrono::milliseconds(1)).has_value());
+    ::testing::Mock::VerifyAndClearExpectations(&mock_);
+
+    // A sample the LM sent before it processed our registration: stored, but never notified.
+    EXPECT_CALL(mock_, GetActiveRunTarget()).Times(0);
+    EXPECT_CALL(mock_, GetNewSamples(_)).WillOnce(Invoke([](std::size_t) {
+        std::vector<ActivationResult> samples;
+        samples.push_back(ActivationResult{RunTargetName{"Startup"}, RunTargetActivationSource::kInitialActivation});
+        return score::Result<std::vector<ActivationResult>>{std::move(samples)};
+    }));
+
+    std::optional<RunTargetActivationSource> source{};
+    std::optional<RunTargetName> name{};
+    ASSERT_TRUE(sut->register_run_target_activation_callback([&](RunTargetActivationSource s, RunTargetName n) {
+                       source = s;
+                       name = n;
+                   })
+                    .has_value());
+
+    ASSERT_TRUE(name.has_value());
+    EXPECT_EQ(name.value(), "Startup");
+    EXPECT_EQ(source.value(), RunTargetActivationSource::kInitialActivation);
+}
+
+TEST_F(LmControlWaitForConnectionTest, NoWaitMeansNoGetActive)
+{
+    RecordProperty(
+        "Description",
+        "Registering the activation callback without waiting for the connection, only drain the pending samples.");
+
+    auto sut = MakeConnected();
+
+    EXPECT_CALL(mock_, GetActiveRunTarget()).Times(0);
+    EXPECT_CALL(mock_, GetNewSamples(_)).Times(1);
+
+    EXPECT_TRUE(sut->register_run_target_activation_callback([](RunTargetActivationSource, RunTargetName) {
+                   })
+                    .has_value());
+}
+
+TEST_F(LmControlWaitForConnectionTest, Failed)
+{
+    RecordProperty(
+        "Description",
+        "If the round trip that confirms the notification registration fails, wait_for_connection still succeeds "
+        "and registering the callback still reads the pending activation results.");
+
+    auto sut = MakeConnected();
+
+    EXPECT_CALL(mock_, GetActiveRunTarget()).WillOnce(Return(score::MakeUnexpected(ExecErrc::kCommunicationError)));
+    EXPECT_CALL(mock_, GetNewSamples(_)).Times(1);
+
+    ILmControl& lm_control = *sut;
+    EXPECT_TRUE(lm_control.wait_for_connection(std::chrono::milliseconds(1)).has_value());
+    EXPECT_TRUE(sut->register_run_target_activation_callback([](RunTargetActivationSource, RunTargetName) {
+                   })
+                    .has_value());
 }
 
 // ---------------------------------------------------------------------------

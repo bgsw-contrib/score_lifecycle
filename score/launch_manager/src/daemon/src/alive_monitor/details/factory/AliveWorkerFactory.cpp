@@ -13,22 +13,24 @@
 
 #include "score/mw/launch_manager/alive_monitor/details/factory/AliveWorkerFactory.hpp"
 
-#include <cassert>
-#include <cmath>
-#include <cstring>
+#include <sys/mman.h>  // IWYU pragma: keep
+#include <exception>
+#include <memory>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
-#include <score/assert.hpp>
-
-#include "score/launch_manager/src/daemon/src/common/log.hpp"
+#include "score/mw/launch_manager/alive_monitor/details/common/Observer.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/factory/IAliveWorkerFactory.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/ifappl/MonitorIfDaemon.hpp"
+#include "score/mw/launch_manager/alive_monitor/details/ifexm/IObservableEventReader.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/ifexm/ObservableEvent.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/supervision/Alive.hpp"
-#include "score/mw/launch_manager/alive_monitor/details/timers/TimeConversion.hpp"
-#include "score/mw/launch_manager/alive_monitor/details/timers/Timers_OsClock.hpp"
 #include "score/mw/launch_manager/common/alive_interface_path.hpp"
 #include "score/mw/launch_manager/common/constants.hpp"
 #include "score/mw/launch_manager/common/identifier_hash.hpp"
+#include "score/mw/launch_manager/common/log.hpp"
 
 namespace score::mw::lifecycle::internal::saf::factory
 {
@@ -44,6 +46,7 @@ AliveWorkerFactory::AliveWorkerFactory() : IAliveWorkerFactory()
 /// @param [in] args Arguments to construct the observer with
 /// @returns True if successful, false otherwise. When false, @p result may or may not have been emplaced to.
 template <typename ObserverType, class T, typename... Args>
+// codeql[cpp/number-of-parameters-per-function] False positive: Variadic template the count comes from forwarding the arguments.
 bool EmplaceAndAttach(
     std::vector<ObserverType>& result,
     common::Observable<T>& observable,
@@ -119,9 +122,12 @@ bool AliveWorkerFactory::createAliveIfIpc(
     try
     {
         const std::string pathInterface = aliveInterfacePath(component_id);
-        auto& server = servers.emplace_back();
 
-        if (initIpcServerWithUidBasedAccess(server, pathInterface, uid))
+        ifappl::CheckpointIpcServer server{};
+        const bool initialized = initIpcServerWithUidBasedAccess(server, pathInterface, uid);
+        servers.emplace_back(std::move(server));
+
+        if (initialized)
         {
             LM_LOG_DEBUG() << "Successfully created Monitor interface IPC with path:" << pathInterface;
             return true;
@@ -148,6 +154,7 @@ bool AliveWorkerFactory::createAliveIf(
     return EmplaceAndAttach(interfaces, event, "MonitorInterface", ipc_server, ipc_server.getPath().data());
 }
 
+// codeql[cpp/number-of-parameters-per-function] Dismiss: A struct wouldn't make it easier to read.
 bool AliveWorkerFactory::createAliveSupervision(
     std::vector<supervision::Alive>& supervisions,
     ifappl::MonitorIfDaemon& interface,
