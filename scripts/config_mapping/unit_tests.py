@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from attribute_plugin import add_test_properties
 
 # Ensure lifecycle_config.py can be found regardless of how Bazel lays out runfiles
 _scripts_dir = Path(__file__).resolve().parent
@@ -36,6 +37,7 @@ from lifecycle_config import (
     schema_validation,
     score_defaults,
     SCHED_POLICY_MAP,
+    RLIMIT_UNLIMITED_SENTINEL,
 )
 
 # ---------------------------------------------------------------------------
@@ -70,12 +72,11 @@ def test_preprocessing_basic():
         },
         "alive_supervision": {
             "evaluation_cycle_ms": 500
-        },
-        "watchdog": {}
+        }
     }""")
 
     config = json.loads("""{
-        "schema_version": 1,
+        "schema_version": 2,
         "defaults": {
             "deployment_config": {
                 "shutdown_timeout_ms": 1000,
@@ -85,10 +86,7 @@ def test_preprocessing_basic():
                     "config_default4": "config_default_value4"
                 },
                 "recovery_action": {
-                    "restart": {
-                        "number_of_attempts": 1,
-                        "delay_before_restart_ms": 500
-                    }
+                    "restart": {}
                 }
             },
             "component_properties": {
@@ -121,19 +119,13 @@ def test_preprocessing_basic():
         "run_targets": {},
         "alive_supervision": {
             "evaluation_cycle_ms": 100
-        },
-        "watchdog": {
-            "device_file_path": "/dev/watchdog",
-            "max_timeout_ms": 2000,
-            "deactivate_on_shutdown": true,
-            "require_magic_close": false
         }
     }""")
 
     preprocessed_config = preprocess_defaults(global_defaults, config)
 
     expected_config = json.loads("""{
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "test_comp": {
                 "description": "Test component",
@@ -168,12 +160,6 @@ def test_preprocessing_basic():
         "run_targets": {},
         "alive_supervision": {
             "evaluation_cycle_ms": 100
-        },
-        "watchdog": {
-            "device_file_path": "/dev/watchdog",
-            "max_timeout_ms": 2000,
-            "deactivate_on_shutdown": true,
-            "require_magic_close": false
         }
     }""")
 
@@ -184,56 +170,36 @@ def test_preprocessing_basic():
 
 def test_preprocessing_non_merging_dicts():
     """
-    Keys like 'ready_recovery_action' and 'recovery_action' must NOT merge defaults
-    with user values -- the user value should completely replace the default.
+    Keys like 'recovery_action' must NOT merge defaults with user values --
+    the user value should completely replace the default.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "defaults": {
             "deployment_config": {
-                "ready_recovery_action": {
-                    "restart": {
-                        "number_of_attempts": 100,
-                        "delay_before_restart_ms": 999,
-                    }
-                },
-                "recovery_action": {
-                    "restart": {
-                        "number_of_attempts": 200,
-                        "delay_before_restart_ms": 888,
-                    }
-                },
+                "recovery_action": {"restart": {}},
             }
         },
         "components": {
             "c1": {
                 "component_properties": {},
                 "deployment_config": {
-                    "ready_recovery_action": {
+                    "recovery_action": {
                         "switch_run_target": {"run_target": "fallback_run_target"}
                     },
-                    "recovery_action": {"restart": {"number_of_attempts": 5}},
                 },
-            }
+            },
+            "c2": {"component_properties": {}, "deployment_config": {}},
         },
     }
     result = preprocess_defaults(score_defaults, config)
-    # ready_recovery_action should NOT contain restart keys -- user replaced it entirely
-    assert (
-        "restart"
-        not in result["components"]["c1"]["deployment_config"]["ready_recovery_action"]
-    )
-    # recovery_action should NOT contain switch_run_target -- user replaced with restart
-    assert (
-        "switch_run_target"
-        not in result["components"]["c1"]["deployment_config"]["recovery_action"]
-    )
-    assert (
-        result["components"]["c1"]["deployment_config"]["recovery_action"]["restart"][
-            "number_of_attempts"
-        ]
-        == 5
-    )
+    assert result["components"]["c1"]["deployment_config"]["recovery_action"] == {
+        "switch_run_target": {"run_target": "fallback_run_target"}
+    }
+    # The config default restart replaces the score default switch_run_target
+    assert result["components"]["c2"]["deployment_config"]["recovery_action"] == {
+        "restart": {}
+    }
 
 
 def test_preprocessing_overrides_lists():
@@ -242,7 +208,7 @@ def test_preprocessing_overrides_lists():
     not concatenated with default lists.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "defaults": {
             "component_properties": {
                 "depends_on": ["default_dep1", "default_dep2"],
@@ -267,7 +233,7 @@ def test_preprocessing_minimal_config():
     A config with only components and minimal keys should still work -- defaults applied.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "c1": {
                 "component_properties": {
@@ -293,7 +259,7 @@ def test_preprocessing_empty_components():
     With no components defined the output should still have all top-level sections.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_targets": {"Startup": {}},
         "initial_run_target": "Startup",
         "fallback_run_target": {"transition_timeout_ms": 1},
@@ -309,7 +275,7 @@ def test_preprocessing_fallback_with_custom_defaults():
     rather than from score_defaults.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_targets": {"Startup": {}},
         "initial_run_target": "Startup",
         "fallback_run_target": {},
@@ -326,7 +292,7 @@ def test_preprocessing_alive_supervision_presence_based_on_app_type():
     Non-supervised types (Native, Reporting) must not.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "native_app": {
                 "component_properties": {
@@ -380,7 +346,7 @@ def test_preprocessing_preserves_component_description():
     Component descriptions from the input should be preserved in the output.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "my_app": {
                 "description": "My application desc",
@@ -407,7 +373,7 @@ def test_preprocessing_env_vars_deep_merge():
     }
 
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "defaults": {
             "deployment_config": {
                 "environmental_variables": {"DEFAULT_VAR": "from_defaults"}
@@ -437,7 +403,7 @@ def test_preprocessing_no_defaults_section():
     When no 'defaults' section in config, score_defaults are applied directly.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "c1": {
                 "component_properties": {
@@ -458,7 +424,7 @@ def test_preprocessing_no_defaults_section():
 
 def _config_with_file_state(file_state):
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "c1": {
                 "component_properties": {
@@ -512,7 +478,7 @@ def test_preprocessing_file_state_defaults_not_applied_for_process_state():
     Without a file_state ready condition, no file_state defaults are added.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "c1": {
                 "component_properties": {
@@ -539,7 +505,7 @@ def test_preprocessing_file_state_defaults_not_applied_for_process_state():
 def test_cyclic_dependencies_no_cycle():
     """No dependency cycles -- should not raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "a": {"component_properties": {"depends_on": []}},
             "b": {"component_properties": {"depends_on": ["a"]}},
@@ -550,10 +516,17 @@ def test_cyclic_dependencies_no_cycle():
     check_cyclic_dependencies(config)  # no exception == pass
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_direct_component_cycle():
     """A -> B -> A in component dependencies should raise (when reachable from a Run Target)."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "a": {"component_properties": {"depends_on": ["b"]}},
             "b": {"component_properties": {"depends_on": ["a"]}},
@@ -565,10 +538,17 @@ def test_cyclic_dependencies_direct_component_cycle():
         check_cyclic_dependencies(config)
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_indirect_component_cycle():
     """A -> B -> C -> A in component dependencies should raise (when reachable)."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "a": {"component_properties": {"depends_on": ["b"]}},
             "b": {"component_properties": {"depends_on": ["c"]}},
@@ -581,10 +561,17 @@ def test_cyclic_dependencies_indirect_component_cycle():
         check_cyclic_dependencies(config)
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_run_target_cycle():
     """Run Target depending on another that depends back should raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {"RT1": {"depends_on": ["RT2"]}, "RT2": {"depends_on": ["RT1"]}},
         "fallback_run_target": {},
@@ -596,7 +583,7 @@ def test_cyclic_dependencies_run_target_cycle():
 def test_cyclic_dependencies_diamond_no_false_positive():
     """Diamond dependency (A->B, A->C, B->D, C->D) should not raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "a": {"component_properties": {"depends_on": ["b", "c"]}},
             "b": {"component_properties": {"depends_on": ["d"]}},
@@ -609,10 +596,17 @@ def test_cyclic_dependencies_diamond_no_false_positive():
     check_cyclic_dependencies(config)  # no exception == pass
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_component_depends_on_nonexistent():
     """Component depending on something not in components or run_targets should raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {"a": {"component_properties": {"depends_on": ["nonexistent"]}}},
         "run_targets": {"RT1": {"depends_on": ["a"]}},
         "fallback_run_target": {},
@@ -621,10 +615,17 @@ def test_cyclic_dependencies_component_depends_on_nonexistent():
         check_cyclic_dependencies(config)
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_run_target_depends_on_unknown():
     """Run Target depending on unknown target/component should raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {"RT1": {"depends_on": ["ghost_component"]}},
         "fallback_run_target": {},
@@ -633,10 +634,17 @@ def test_cyclic_dependencies_run_target_depends_on_unknown():
         check_cyclic_dependencies(config)
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_cyclic_dependencies_self_referencing_component():
     """A component depending on itself should raise."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {"a": {"component_properties": {"depends_on": ["a"]}}},
         "run_targets": {"Startup": {"depends_on": ["a"]}},
         "fallback_run_target": {},
@@ -648,7 +656,7 @@ def test_cyclic_dependencies_self_referencing_component():
 def test_cyclic_dependencies_unreachable_components_ignored():
     """Components not reachable from any Run Target or fallback should not be checked."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "orphan_a": {"component_properties": {"depends_on": ["orphan_b"]}},
             "orphan_b": {"component_properties": {"depends_on": ["orphan_a"]}},
@@ -669,7 +677,7 @@ def test_cyclic_dependencies_unreachable_components_ignored():
 def full_valid_config():
     """Return a preprocessed config that passes all custom validations."""
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -682,7 +690,6 @@ def full_valid_config():
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
 
 
@@ -726,6 +733,30 @@ def test_custom_validations_recovery_target_not_fallback(full_valid_config):
     assert custom_validations(full_valid_config) is False
 
 
+def test_custom_validations_component_recovery_target_not_fallback(full_valid_config):
+    """Component switch_run_target recovery actions must target fallback_run_target (currently a known limitation)."""
+    full_valid_config["components"]["app1"]["deployment_config"] = {
+        "recovery_action": {"switch_run_target": {"run_target": "Startup"}}
+    }
+    assert custom_validations(full_valid_config) is False
+
+
+def test_custom_validations_component_recovery_target_fallback(full_valid_config):
+    """A component switch_run_target recovery action targeting fallback_run_target is valid."""
+    full_valid_config["components"]["app1"]["deployment_config"] = {
+        "recovery_action": {"switch_run_target": {"run_target": "fallback_run_target"}}
+    }
+    assert custom_validations(full_valid_config) is True
+
+
+def test_custom_validations_component_restart_recovery_action(full_valid_config):
+    """A component restart recovery action is not affected by the fallback_run_target constraint."""
+    full_valid_config["components"]["app1"]["deployment_config"] = {
+        "recovery_action": {"restart": {}}
+    }
+    assert custom_validations(full_valid_config) is True
+
+
 def test_custom_validations_ready_condition_file_state(full_valid_config):
     """A ready condition based on the file state alone is valid."""
     full_valid_config["components"]["app1"]["component_properties"][
@@ -745,6 +776,13 @@ def test_custom_validations_ready_condition_both_states(full_valid_config):
     assert custom_validations(full_valid_config) is False
 
 
+@add_test_properties(
+    partially_verifies=[
+        "comp_req__launch_man__comp_dep_ver_cmp_time",
+    ],
+    test_type="requirements-based",
+    derivation_technique="requirements-analysis",
+)
 def test_custom_validations_cyclic_deps_fails(full_valid_config):
     """Cyclic dependencies from check_cyclic_dependencies should be caught."""
     full_valid_config["components"]["c1"] = {
@@ -772,7 +810,7 @@ def test_custom_validations_multiple_errors(full_valid_config):
 def test_gen_config_minimal(tmp_path):
     """gen_config should produce a valid output file with minimal configuration."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -790,7 +828,6 @@ def test_gen_config_minimal(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
     output_files = list(tmp_path.glob("*.json"))
@@ -799,7 +836,7 @@ def test_gen_config_minimal(tmp_path):
     with open(output_files[0]) as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
     assert len(output["components"]) == 1
     assert output["components"][0]["name"] == "app1"
     assert output["initial_run_target"] == "Startup"
@@ -811,7 +848,7 @@ def test_gen_config_with_alive_supervision(tmp_path):
     When application_type is Reporting_And_Supervised alive_supervision should be in output.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -837,14 +874,13 @@ def test_gen_config_with_alive_supervision(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     app_profile = output["components"][0]["component_properties"]["application_profile"]
     assert "alive_supervision" in app_profile
@@ -859,7 +895,7 @@ def test_gen_config_without_alive_supervision(tmp_path):
     When application_type is REPORTING (not supervised) alive_supervision should NOT be in output.
     """
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -877,78 +913,23 @@ def test_gen_config_without_alive_supervision(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     app_profile = output["components"][0]["component_properties"]["application_profile"]
     assert "alive_supervision" not in app_profile
 
 
-def test_gen_config_with_watchdog(tmp_path):
-    """Watchdog with all required fields should be included in output."""
+def _gen_config_with_sandbox(tmp_path, sandbox, input_filename="test_input.json"):
+    """Helper: run gen_config for a single component with the given sandbox dict, and return
+    the generated sandbox output dict."""
     config = {
-        "schema_version": 1,
-        "components": {},
-        "run_targets": {"Startup": {}},
-        "initial_run_target": "Startup",
-        "fallback_run_target": {},
-        "alive_supervision": {},
-        "watchdog": {
-            "device_file_path": "/dev/watchdog0",
-            "max_timeout_ms": 5000,
-            "deactivate_on_shutdown": True,
-            "require_magic_close": True,
-        },
-    }
-    gen_config(str(tmp_path), config, "test_input.json")
-
-    with open(tmp_path / "test_input_gen.json") as f:
-        output = json.load(f)
-
-    assert output["schema_version"] == 1
-
-    assert output["watchdog"]["device_file_path"] == "/dev/watchdog0"
-    assert output["watchdog"]["max_timeout_ms"] == 5000
-    assert output["watchdog"]["deactivate_on_shutdown"] is True
-    assert output["watchdog"]["require_magic_close"] is True
-
-
-def test_gen_config_watchdog_partial_fields_omitted(tmp_path):
-    """
-    When watchdog has missing required fields the entire watchdog key should be omitted.
-    This case will be caught during json schema validation.
-    """
-    config = {
-        "schema_version": 1,
-        "components": {},
-        "run_targets": {"Startup": {}},
-        "initial_run_target": "Startup",
-        "fallback_run_target": {},
-        "alive_supervision": {},
-        "watchdog": {
-            "device_file_path": "/dev/watchdog0"
-        },  # missing max_timeout_ms, deactivate_on_shutdown, require_magic_close
-    }
-    gen_config(str(tmp_path), config, "test_input.json")
-
-    with open(tmp_path / "test_input_gen.json") as f:
-        output = json.load(f)
-
-    assert output["schema_version"] == 1
-
-    assert "watchdog" not in output
-
-
-def test_gen_config_with_sandbox_limits(tmp_path):
-    """sandbox max_memory_usage, max_cpu_usage and affinity_mask should appear in output when present."""
-    config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -958,13 +939,7 @@ def test_gen_config_with_sandbox_limits(tmp_path):
                     "ready_timeout_ms": 1000,
                     "shutdown_timeout_ms": 2000,
                     "bin_dir": "/opt",
-                    "sandbox": {
-                        "uid": 1000,
-                        "gid": 1000,
-                        "max_memory_usage": 1024,
-                        "max_cpu_usage": 50,
-                        "affinity_mask": "0x3",
-                    },
+                    "sandbox": {"uid": 1000, "gid": 1000, **sandbox},
                 },
             }
         },
@@ -972,25 +947,168 @@ def test_gen_config_with_sandbox_limits(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
-    gen_config(str(tmp_path), config, "test_input.json")
+    gen_config(str(tmp_path), config, input_filename)
 
-    with open(tmp_path / "test_input_gen.json") as f:
+    with open(tmp_path / output_filename(input_filename)) as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    return output["components"][0]["deployment_config"]["sandbox"]
 
-    sandbox = output["components"][0]["deployment_config"]["sandbox"]
-    assert sandbox["max_memory_usage"] == 1024
-    assert sandbox["max_cpu_usage"] == 50
-    assert sandbox["affinity_mask"] == 3
+
+def test_gen_config_rlimit_scalar_shorthand(tmp_path):
+    """A scalar rlimit value expands to an equal soft/hard pair."""
+    sandbox = _gen_config_with_sandbox(tmp_path, {"rlimits": {"RLIMIT_NOFILE": 1024}})
+    assert sandbox["rlimits"] == [
+        {"resource": "POSIX_RLIMIT_NOFILE", "soft": 1024, "hard": 1024}
+    ]
+
+
+def test_gen_config_rlimit_explicit_pair(tmp_path):
+    """An explicit {soft, hard} pair is passed through unchanged."""
+    sandbox = _gen_config_with_sandbox(
+        tmp_path, {"rlimits": {"RLIMIT_AS": {"soft": 1024, "hard": 2048}}}
+    )
+    assert sandbox["rlimits"] == [
+        {"resource": "POSIX_RLIMIT_AS", "soft": 1024, "hard": 2048}
+    ]
+
+
+def test_gen_config_rlimit_unlimited_soft(tmp_path):
+    """ "unlimited" in the soft position resolves to the sentinel."""
+    sandbox = _gen_config_with_sandbox(
+        tmp_path,
+        {"rlimits": {"RLIMIT_CPU": {"soft": "unlimited", "hard": "unlimited"}}},
+    )
+    assert sandbox["rlimits"] == [
+        {
+            "resource": "POSIX_RLIMIT_CPU",
+            "soft": RLIMIT_UNLIMITED_SENTINEL,
+            "hard": RLIMIT_UNLIMITED_SENTINEL,
+        }
+    ]
+
+
+def test_gen_config_rlimit_unlimited_hard_only(tmp_path):
+    """ "unlimited" in the hard position resolves to the sentinel while soft stays numeric."""
+    sandbox = _gen_config_with_sandbox(
+        tmp_path, {"rlimits": {"RLIMIT_CPU": {"soft": 10, "hard": "unlimited"}}}
+    )
+    assert sandbox["rlimits"] == [
+        {"resource": "POSIX_RLIMIT_CPU", "soft": 10, "hard": RLIMIT_UNLIMITED_SENTINEL}
+    ]
+
+
+def test_gen_config_rlimit_scalar_unlimited(tmp_path):
+    """The scalar shorthand also accepts "unlimited"."""
+    sandbox = _gen_config_with_sandbox(
+        tmp_path, {"rlimits": {"RLIMIT_FSIZE": "unlimited"}}
+    )
+    assert sandbox["rlimits"] == [
+        {
+            "resource": "POSIX_RLIMIT_FSIZE",
+            "soft": RLIMIT_UNLIMITED_SENTINEL,
+            "hard": RLIMIT_UNLIMITED_SENTINEL,
+        }
+    ]
+
+
+def test_gen_config_rlimit_soft_greater_than_hard_rejected(tmp_path):
+    """soft > hard must be rejected with a message naming the component and the limit."""
+    with pytest.raises(ValueError, match="app1.*RLIMIT_AS"):
+        _gen_config_with_sandbox(
+            tmp_path, {"rlimits": {"RLIMIT_AS": {"soft": 2048, "hard": 1024}}}
+        )
+
+
+def test_gen_config_rlimit_core_zero_accepted(tmp_path):
+    """RLIMIT_CORE: 0 is a legitimate value (disables core dumps), not "skip"."""
+    sandbox = _gen_config_with_sandbox(tmp_path, {"rlimits": {"RLIMIT_CORE": 0}})
+    assert sandbox["rlimits"] == [
+        {"resource": "POSIX_RLIMIT_CORE", "soft": 0, "hard": 0}
+    ]
+
+
+def test_gen_config_no_rlimits_omits_key(tmp_path):
+    """When no rlimits are configured, the 'rlimits' key is omitted entirely."""
+    sandbox = _gen_config_with_sandbox(tmp_path, {})
+    assert "rlimits" not in sandbox
+
+
+# ---------------------------------------------------------------------------
+# sandbox.rlimits schema validation
+# ---------------------------------------------------------------------------
+
+
+def _config_with_rlimits(rlimits):
+    config = _minimal_config_with_ready_timeout_ms(500)
+    config["components"] = {
+        "app1": {
+            "component_properties": {
+                "binary_name": "app1",
+                "application_profile": {"application_type": "Native"},
+            },
+            "deployment_config": {"sandbox": {"uid": 0, "gid": 0, "rlimits": rlimits}},
+        }
+    }
+    return config
+
+
+def test_schema_rejects_unknown_rlimit_key(schema_file):
+    """Any limit outside the POSIX seven is rejected at config-compile time."""
+    schema = load_json_file(schema_file)
+    assert (
+        schema_validation(_config_with_rlimits({"RLIMIT_MEMLOCK": 1}), schema) is False
+    )
+
+
+@pytest.mark.parametrize("bad_key", ["as", "rlimit_as", "RLIMIT_as"])
+def test_schema_rejects_non_exact_rlimit_key_spelling(schema_file, bad_key):
+    """Keys are matched exactly and case-sensitively; no spelling is normalised."""
+    schema = load_json_file(schema_file)
+    assert schema_validation(_config_with_rlimits({bad_key: 1}), schema) is False
+
+
+def test_schema_rejects_negative_rlimit_value(schema_file):
+    schema = load_json_file(schema_file)
+    assert (
+        schema_validation(_config_with_rlimits({"RLIMIT_NOFILE": -1}), schema) is False
+    )
+
+
+def test_schema_rejects_non_integer_rlimit_value(schema_file):
+    schema = load_json_file(schema_file)
+    assert (
+        schema_validation(_config_with_rlimits({"RLIMIT_NOFILE": 1.5}), schema) is False
+    )
+
+
+def test_schema_rejects_arbitrary_string_rlimit_value(schema_file):
+    """Only the literal "unlimited" is accepted as a string value."""
+    schema = load_json_file(schema_file)
+    assert (
+        schema_validation(_config_with_rlimits({"RLIMIT_NOFILE": "max"}), schema)
+        is False
+    )
+
+
+def test_schema_accepts_rlimit_core_zero(schema_file):
+    """Regression guard: the schema must not copy the outgoing max_* options'
+    exclusiveMinimum: 0, which would reject the meaningful value 0."""
+    schema = load_json_file(schema_file)
+    assert schema_validation(_config_with_rlimits({"RLIMIT_CORE": 0}), schema) is True
+
+
+def test_schema_accepts_unlimited_in_both_positions(schema_file):
+    schema = load_json_file(schema_file)
+    rlimits = {"RLIMIT_CPU": {"soft": "unlimited", "hard": "unlimited"}}
+    assert schema_validation(_config_with_rlimits(rlimits), schema) is True
 
 
 def test_gen_config_without_affinity_mask(tmp_path):
     """affinity_mask should be absent from the output when not configured."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -1011,7 +1129,6 @@ def test_gen_config_without_affinity_mask(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
@@ -1020,6 +1137,12 @@ def test_gen_config_without_affinity_mask(tmp_path):
 
     sandbox = output["components"][0]["deployment_config"]["sandbox"]
     assert "affinity_mask" not in sandbox
+
+
+def test_gen_config_affinity_mask(tmp_path):
+    """A configured affinity mask is converted from hexadecimal to an integer."""
+    sandbox = _gen_config_with_sandbox(tmp_path, {"affinity_mask": "0x3"})
+    assert sandbox["affinity_mask"] == 3
 
 
 @pytest.mark.parametrize(
@@ -1055,25 +1178,24 @@ def test_parse_affinity_mask_rejects_invalid_values(value):
 def test_gen_config_output_filename_matches_spec(tmp_path):
     """Output files should follow the {stem}_gen.json pattern."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {"Startup": {}},
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "my_config.json")
     with open(tmp_path / "my_config_gen.json") as f:
         output = json.load(f)
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
     assert (tmp_path / "my_config_gen.json").exists()
 
 
 def test_gen_config_env_variables_list_format(tmp_path):
     """environmental_variables should be output as a list of {key, value} dicts."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "app1": {
                 "component_properties": {
@@ -1092,14 +1214,13 @@ def test_gen_config_env_variables_list_format(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     env = output["components"][0]["deployment_config"]["environmental_variables"]
     assert isinstance(env, list)
@@ -1112,7 +1233,7 @@ def test_gen_config_env_variables_list_format(tmp_path):
 def test_gen_config_run_target_with_dependencies(tmp_path):
     """Run Targets with depends_on should include that field in output."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "comp1": {
                 "component_properties": {
@@ -1144,14 +1265,13 @@ def test_gen_config_run_target_with_dependencies(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {"evaluation_cycle_ms": 500},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     rt_names = {rt["name"] for rt in output["run_targets"]}
     assert "RT1" in rt_names and "RT2" in rt_names
@@ -1163,7 +1283,7 @@ def test_gen_config_run_target_with_dependencies(tmp_path):
 def test_gen_config_recovery_action_switch_run_target(tmp_path):
     """recovery_action with switch_run_target should output the run_target correctly."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {
             "Startup": {
@@ -1173,24 +1293,113 @@ def test_gen_config_recovery_action_switch_run_target(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     rt_map = {rt["name"]: rt for rt in output["run_targets"]}
     assert rt_map["Startup"]["recovery_action"]["run_target"] == "fallback_rt"
+
+
+def _gen_component_recovery_action(tmp_path, recovery_action):
+    config = {
+        "schema_version": 2,
+        "components": {
+            "c1": {
+                "component_properties": {
+                    "application_profile": {"application_type": "REPORTING"}
+                },
+                "deployment_config": {
+                    "ready_timeout_ms": 1000,
+                    "shutdown_timeout_ms": 2000,
+                    "bin_dir": "/opt",
+                    "sandbox": {"uid": 1000, "gid": 1000},
+                    "recovery_action": recovery_action,
+                },
+            }
+        },
+        "run_targets": {"Startup": {}},
+        "initial_run_target": "Startup",
+        "fallback_run_target": {},
+        "alive_supervision": {},
+    }
+    gen_config(str(tmp_path), config, "test.json")
+    with open(tmp_path / "test_gen.json") as f:
+        return json.load(f)["components"][0]["deployment_config"]
+
+
+def test_gen_config_component_recovery_action_restart(tmp_path):
+    """A component restart recovery action is mapped to an empty RestartAction."""
+    depl = _gen_component_recovery_action(tmp_path, {"restart": {}})
+    assert depl["recovery_action"] == {"restart": {}}
+
+
+def test_gen_config_component_recovery_action_switch_run_target(tmp_path):
+    """A component switch_run_target recovery action is mapped to a SwitchRunTargetAction."""
+    depl = _gen_component_recovery_action(
+        tmp_path, {"switch_run_target": {"run_target": "fallback_run_target"}}
+    )
+    assert depl["recovery_action"] == {
+        "switch_run_target": {"run_target": "fallback_run_target"}
+    }
+
+
+def test_gen_config_component_recovery_action_unknown_rejected(tmp_path):
+    """An unknown component recovery action is rejected instead of silently dropped."""
+    with pytest.raises(ValueError, match="unsupported recovery_action"):
+        _gen_component_recovery_action(tmp_path, {"unknown": {}})
+
+
+def _config_with_component_recovery_action(recovery_action):
+    config = _config_with_rlimits({})
+    config["components"]["app1"]["deployment_config"]["recovery_action"] = (
+        recovery_action
+    )
+    return config
+
+
+def test_schema_accepts_component_restart(schema_file):
+    schema = load_json_file(schema_file)
+    config = _config_with_component_recovery_action({"restart": {}})
+    assert schema_validation(config, schema) is True
+
+
+@pytest.mark.parametrize(
+    "restart",
+    [{"number_of_attempts": 1}, {"delay_before_restart_ms": 0}],
+    ids=["number_of_attempts", "delay_before_restart_ms"],
+)
+def test_schema_rejects_component_restart_parameters(schema_file, restart):
+    """restart has no parameters of its own; it uses the activation_retry_* settings."""
+    schema = load_json_file(schema_file)
+    config = _config_with_component_recovery_action({"restart": restart})
+    assert schema_validation(config, schema) is False
+
+
+def test_schema_rejects_component_restart_and_switch_run_target(schema_file):
+    schema = load_json_file(schema_file)
+    config = _config_with_component_recovery_action(
+        {"restart": {}, "switch_run_target": {"run_target": "fallback_run_target"}}
+    )
+    assert schema_validation(config, schema) is False
+
+
+def test_schema_rejects_run_target_restart(schema_file):
+    schema = load_json_file(schema_file)
+    config = _config_with_component_recovery_action({"restart": {}})
+    config["run_targets"]["Startup"] = {"recovery_action": {"restart": {}}}
+    assert schema_validation(config, schema) is False
 
 
 def test_gen_config_scheduling_policy_mapping(tmp_path):
     """scheduling_policy should be mapped: SCHED_OTHER->OTHER, SCHED_FIFO->FIFO, SCHED_RR->RR."""
     for src, expected in SCHED_POLICY_MAP.items():
         config = {
-            "schema_version": 1,
+            "schema_version": 2,
             "components": {
                 "c1": {
                     "component_properties": {
@@ -1208,12 +1417,11 @@ def test_gen_config_scheduling_policy_mapping(tmp_path):
             "initial_run_target": "Startup",
             "fallback_run_target": {"transition_timeout_ms": 1},
             "alive_supervision": {},
-            "watchdog": {},
         }
         gen_config(str(tmp_path), config, "test.json")
         with open(tmp_path / "test_gen.json") as f:
             output = json.load(f)
-        assert output["schema_version"] == 1
+        assert output["schema_version"] == 2
         assert (
             output["components"][0]["deployment_config"]["sandbox"]["scheduling_policy"]
             == expected
@@ -1221,52 +1429,81 @@ def test_gen_config_scheduling_policy_mapping(tmp_path):
         tmp_path.joinpath("test_gen.json").unlink()
 
 
-def test_gen_config_ready_recovery_action(tmp_path):
-    """ready_recovery_action with restart sub-keys should output number_of_attempts and delay_before_restart_ms."""
+def _activation_retry_config(key, defaults_value=None, component_value=None):
+    depl = {
+        "ready_timeout_ms": 1000,
+        "shutdown_timeout_ms": 2000,
+        "bin_dir": "/opt",
+        "sandbox": {"uid": 1000, "gid": 1000},
+    }
+    if component_value is not None:
+        depl[key] = component_value
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
-            "c1": {
+            name: {
                 "component_properties": {
                     "application_profile": {"application_type": "REPORTING"}
                 },
-                "deployment_config": {
-                    "ready_timeout_ms": 1000,
-                    "shutdown_timeout_ms": 2000,
-                    "bin_dir": "/opt",
-                    "sandbox": {"uid": 1000, "gid": 1000},
-                    "ready_recovery_action": {
-                        "restart": {
-                            "number_of_attempts": 3,
-                            "delay_before_restart_ms": 5000,
-                        }
-                    },
-                },
+                "deployment_config": dict(depl),
             }
+            for name in ["c1"]
         },
         "run_targets": {"Startup": {}},
         "initial_run_target": "Startup",
         "fallback_run_target": {"transition_timeout_ms": 1},
         "alive_supervision": {},
-        "watchdog": {},
     }
-    gen_config(str(tmp_path), config, "test.json")
+    if defaults_value is not None:
+        config["defaults"] = {"deployment_config": {key: defaults_value}}
+        config["components"]["c2"] = {
+            "component_properties": {
+                "application_profile": {"application_type": "REPORTING"}
+            },
+            "deployment_config": {k: v for k, v in depl.items() if k != key},
+        }
+    return config
 
+
+def _generated_activation_retry(tmp_path, config, key):
+    gen_config(str(tmp_path), config, "test.json")
     with open(tmp_path / "test_gen.json") as f:
         output = json.load(f)
+    return {c["name"]: c["deployment_config"][key] for c in output["components"]}
 
-    assert output["schema_version"] == 1
 
-    rra = output["components"][0]["deployment_config"]["ready_recovery_action"]
-    assert rra["number_of_attempts"] == 3
-    assert rra["delay_before_restart_ms"] == 5000
+@pytest.mark.parametrize("key", ["activation_attempts", "activation_retry_delay_ms"])
+def test_gen_config_activation_retry_passed_through(tmp_path, key):
+    """An activation_attempts / activation_retry_delay_ms value set on a component is passed through to the output."""
+    config = _activation_retry_config(key, component_value=3)
+    assert _generated_activation_retry(tmp_path, config, key) == {"c1": 3}
+
+
+@pytest.mark.parametrize(
+    "key, expected_default",
+    [("activation_attempts", 1), ("activation_retry_delay_ms", 0)],
+)
+def test_gen_config_activation_retry_default(tmp_path, key, expected_default):
+    """An activation_attempts / activation_retry_delay_ms value absent everywhere results in its default."""
+    config = preprocess_defaults(score_defaults, _activation_retry_config(key))
+    assert _generated_activation_retry(tmp_path, config, key) == {
+        "c1": expected_default
+    }
+
+
+@pytest.mark.parametrize("key", ["activation_attempts", "activation_retry_delay_ms"])
+def test_gen_config_activation_retry_inherited_and_overridden(tmp_path, key):
+    """An activation_attempts / activation_retry_delay_ms value from defaults is inherited, a component value overrides it."""
+    config = _activation_retry_config(key, defaults_value=4, component_value=1)
+    config = preprocess_defaults(score_defaults, config)
+    assert _generated_activation_retry(tmp_path, config, key) == {"c1": 1, "c2": 4}
 
 
 ## TODO
 def test_gen_config_unmapped_scheduling_policy(tmp_path):
     """An unknown scheduling_policy should pass through unchanged."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {
             "c1": {
                 "component_properties": {
@@ -1288,14 +1525,13 @@ def test_gen_config_unmapped_scheduling_policy(tmp_path):
         "initial_run_target": "Startup",
         "fallback_run_target": {"transition_timeout_ms": 1},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test.json")
 
     with open(tmp_path / "test_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
 
     # SCHED_DEADLINE is NOT in SCHED_POLICY_MAP so it should pass through
     assert (
@@ -1307,20 +1543,19 @@ def test_gen_config_unmapped_scheduling_policy(tmp_path):
 def test_gen_config_with_empty_components_list_generates_empty_array(tmp_path):
     """An empty components dict should produce an empty components list."""
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {"Startup": {}},
         "initial_run_target": "Startup",
         "fallback_run_target": {},
         "alive_supervision": {},
-        "watchdog": {},
     }
     gen_config(str(tmp_path), config, "test_input.json")
 
     with open(tmp_path / "test_input_gen.json") as f:
         output = json.load(f)
 
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
     assert output["components"] == []
 
 
@@ -1436,7 +1671,7 @@ def test_schema_validation_smoke():
 
 def _minimal_config_with_ready_timeout_ms(ready_timeout_ms):
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "components": {},
         "run_targets": {},
         "initial_run_target": "Startup",

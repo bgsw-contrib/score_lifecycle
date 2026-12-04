@@ -87,7 +87,7 @@ Rationale Behind Architecture Decomposition
 
 Mandatory: A motivation for the decomposition or reason for not further splitting it into internal components.
 
-.. note:: Common decisions across components / cross cutting concepts is at the higher level.
+.. note:: Common decisions across components / cross-cutting concepts are at the higher level.
 
 Static Architecture
 -------------------
@@ -115,7 +115,49 @@ tbd
 Interfaces
 ----------
 
-tbd
+.. real_arc_int:: Lifecycle C++ Interface
+   :id: real_arc_int__launch_manager__lifecycle_cpp
+   :security: NO
+   :safety: ASIL_B
+   :status: valid
+   :version: 1
+   :fulfils: comp_req__launch_man__lifecycle_lang_support[version==1]
+   :language: cpp
+
+.. real_arc_int:: Lifecycle Rust Interface
+   :id: real_arc_int__launch_manager__lifecycle_rust
+   :security: NO
+   :safety: ASIL_B
+   :status: valid
+   :version: 1
+   :fulfils: comp_req__launch_man__lifecycle_lang_support[version==1]
+   :language: rust
+
+.. real_arc_int:: Alive C++ Interface
+   :id: real_arc_int__launch_manager__alive_cpp
+   :security: NO
+   :safety: ASIL_B
+   :status: valid
+   :version: 1
+   :fulfils: comp_req__launch_man__report_lang_support[version==1]
+   :language: cpp
+
+.. real_arc_int:: Alive Rust Interface
+   :id: real_arc_int__launch_manager__alive_rust
+   :security: NO
+   :safety: ASIL_B
+   :status: valid
+   :version: 1
+   :fulfils: comp_req__launch_man__report_lang_support[version==1]
+   :language: rust
+
+.. real_arc_int:: Control C++ Interface
+   :id: real_arc_int__launch_manager__control_cpp
+   :security: NO
+   :safety: ASIL_B
+   :status: valid
+   :version: 1
+   :language: cpp
 
 Internal Components
 -------------------

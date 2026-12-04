@@ -16,14 +16,24 @@
 #include "score/mw/launch_manager/alive_monitor/mock_alive_monitor.hpp"
 #include "score/mw/launch_manager/alive_monitor/mock_alive_supervision_handle.hpp"
 #include "score/mw/launch_manager/alive_monitor/mock_supervision_factory.hpp"
+#include "score/mw/launch_manager/osal/ipc_comms.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/component_event_queue.hpp"
+#include "score/mw/launch_manager/process_group_manager/mock_iprocess.hpp"
 #include "score/mw/launch_manager/recovery_client/mock_recovery_client.h"
-#include "score/mw/launch_manager/watchdog/mock_IWatchdogIf.hpp"
+#include "score/mw/launch_manager/watchdog/mock_critical_error.hpp"
+#include "score/mw/launch_manager/watchdog/mock_iwatchdog.hpp"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <sched.h>
+#include <unistd.h>
+#include <signal.h>
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -42,18 +52,16 @@ using namespace configuration;
 using namespace watchdog;
 using saf::daemon::MockAliveMonitor;
 
-Config makeMinimalConfig()
+Config makeMinimalConfig(ApplicationType application_type = ApplicationType::Native)
 {
     ComponentConfig component;
     component.name = "comp_a";
-    component.description = "Component A";
-    component.component_properties.binary_name = "true";
-    component.component_properties.application_profile.application_type = ApplicationType::Native;
+    component.component_properties.application_profile.application_type = application_type;
     component.component_properties.application_profile.is_self_terminating = true;
     component.component_properties.ready_condition = ReadyCondition{ProcessState::Running};
     component.deployment_config.ready_timeout_ms = 500U;
     component.deployment_config.shutdown_timeout_ms = 500U;
-    component.deployment_config.executable_path = "/bin/true";
+    component.deployment_config.process_command = configuration::ProcessCommand{"/bin/true", {}};
     component.deployment_config.working_dir = "/workspaces/lifecycle";
     component.deployment_config.sandbox.uid = getuid();
     component.deployment_config.sandbox.gid = getgid();
@@ -62,23 +70,15 @@ Config makeMinimalConfig()
 
     RunTargetConfig startup;
     startup.name = "Startup";
-    startup.description = "Initial Run Target";
     startup.depends_on = {"comp_a"};
     startup.transition_timeout_ms = 5000U;
     startup.recovery_action.run_target = "fallback_run_target";
 
     FallbackRunTargetConfig fallback;
-    fallback.description = "Safe state";
     fallback.transition_timeout_ms = 1500U;
 
     AliveSupervisionConfig alive;
     alive.evaluation_cycle_ms = 500U;
-
-    WatchdogConfig watchdog;
-    watchdog.device_file_path = "/dev/watchdog0";
-    watchdog.max_timeout_ms = 5000U;
-    watchdog.deactivate_on_shutdown = true;
-    watchdog.require_magic_close = false;
 
     std::vector<ComponentConfig> components;
     components.push_back(std::move(component));
@@ -86,7 +86,6 @@ Config makeMinimalConfig()
     // Shutdown always transitions to the "Off" Run Target, so the configuration must provide one.
     RunTargetConfig off;
     off.name = "Off";
-    off.description = "All components stopped";
     off.transition_timeout_ms = 5000U;
 
     std::vector<RunTargetConfig> run_targets;
@@ -99,28 +98,26 @@ Config makeMinimalConfig()
         .setInitialRunTarget("Startup")
         .setFallbackRunTarget(std::move(fallback))
         .setAliveSupervision(alive)
-        .setWatchdog(watchdog)
         .build();
-}
-
-GraphConfig takeGraphConfig(Config& config)
-{
-    return GraphConfig{
-        config.takeComponents(),
-        config.takeRunTargets(),
-        config.takeFallbackRunTarget(),
-        config.takeInitialRunTarget()};
 }
 
 class ProcessGroupManagerWatchdogTest : public Test
 {
   protected:
+    static constexpr osal::ProcessID kMockPid = 100;
+
+    /// @brief Application type of the single component
+    /// @details can be overriden by inherted test classes.
+    virtual ApplicationType applicationType() const
+    {
+        return ApplicationType::Native;
+    }
+
     void expectNormalStartup()
     {
         EXPECT_CALL(*alive_monitor_, init()).WillOnce(Return(true));
         EXPECT_CALL(*alive_monitor_, startMonitoring());
-        EXPECT_CALL(*watchdog_, init(_, _)).WillOnce(Return(true));
-        EXPECT_CALL(*watchdog_, enable()).WillOnce(Return(true));
+        EXPECT_CALL(*watchdog_, init()).WillOnce(Return(true));
     }
 
     void SetUp() override
@@ -137,7 +134,7 @@ class ProcessGroupManagerWatchdogTest : public Test
         // Capture the callback the ProcessGroupManager registers so tests can inject recovery
         // requests as if they came from the Alive Monitor.
         ON_CALL(*recovery_client_, setRecoveryRequestCallback(_)).WillByDefault(SaveArg<0>(&recovery_callback_));
-        ON_CALL(*recovery_client_, sendRecoveryRequest(_)).WillByDefault(Return(true));
+        ON_CALL(*recovery_client_, sendRecoveryRequest(_, _)).WillByDefault(Return(true));
 
         ON_CALL(factory_, constructSupervision).WillByDefault(InvokeWithoutArgs([]() {
             auto publisher = std::make_unique<NiceMock<MockAliveSupervisionHandle>>();
@@ -146,28 +143,49 @@ class ProcessGroupManagerWatchdogTest : public Test
             return publisher;
         }));
 
-        auto watchdog = std::make_unique<StrictMock<MockWatchdogIf>>();
+        auto watchdog = std::make_unique<StrictMock<MockWatchdog>>();
         watchdog_ = watchdog.get();
 
-        auto config = makeMinimalConfig();
+        // A reporting component waits on and posts to the semaphore, so it must be initialised.
+        ASSERT_EQ(sync_->send_sync_.init(0U, false), osal::OsalReturnType::kSuccess);
+
+        // Mock the proc launcher calls
+        auto process_interface = std::make_unique<NiceMock<osal::MockIProcess>>();
+        process_interface_ = process_interface.get();
+        ON_CALL(*process_interface_, startProcess)
+            .WillByDefault(
+                DoAll(SetArgReferee<0>(kMockPid), SetArgReferee<1>(sync_), Return(osal::OsalReturnType::kSuccess)));
+        ON_CALL(*process_interface_, waitForkRunning).WillByDefault(Return(osal::OsalReturnType::kSuccess));
+        ON_CALL(*process_interface_, requestTermination).WillByDefault(Return(osal::OsalReturnType::kSuccess));
+        ON_CALL(*process_interface_, forceTermination).WillByDefault(Return(osal::OsalReturnType::kFail));
+
+        auto config = makeMinimalConfig(applicationType());
 
         process_group_manager_ = std::make_unique<ProcessGroupManager>(
-            takeGraphConfig(config),
+            config.takeGraph(),
             std::move(alive_monitor),
             std::move(recovery_client),
             std::move(watchdog),
-            config.takeWatchdog());
+            std::move(process_interface));
     }
 
     void TearDown() override
     {
         process_group_manager_->deinitialize();
+        // The components share the semaphore, so they are destroyed before it is deinitialised.
+        process_group_manager_.reset();
+        static_cast<void>(sync_->send_sync_.deinit());
     }
 
+    /// @brief Shared memory of a started process. The launcher is mocked, so only the semaphore is used.
+    alignas(osal::IpcCommsSync) std::array<std::byte, sizeof(osal::IpcCommsSync)> sync_buffer_{};
+    const osal::IpcCommsP sync_{reinterpret_cast<osal::IpcCommsSync*>(sync_buffer_.data()), [](osal::IpcCommsSync*) {
+                                }};
     MockAliveMonitor* alive_monitor_{};
     MockRecoveryClient* recovery_client_{};
     IRecoveryClient::RecoveryRequestCallback recovery_callback_{};
-    MockWatchdogIf* watchdog_{};
+    MockWatchdog* watchdog_{};
+    osal::MockIProcess* process_interface_{};
     NiceMock<MockSupervisionFactory> factory_{};
     std::unique_ptr<ProcessGroupManager> process_group_manager_;
 };
@@ -180,7 +198,8 @@ TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogMethods
     // Expected
     InSequence sequence;
     expectNormalStartup();
-    EXPECT_CALL(*watchdog_, disable()).Times(1);
+    // deinitialize() (called in TearDown()) disarms the watchdog first, before the other components are stopped.
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
 
     // When
@@ -199,7 +218,7 @@ TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogService
         process_group_manager_->cancel();
     });
     // Called in deinitialize() after run() returns
-    EXPECT_CALL(*watchdog_, disable()).Times(1);
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
 
     // When
@@ -210,47 +229,141 @@ TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogService
     EXPECT_TRUE(run_result);
 }
 
-TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogFired_WhenRecoveryClientOverflowsDuringRunCall)
+TEST_F(ProcessGroupManagerWatchdogTest, GivenComponentSlowToTerminate_ExpectWatchdogServiced_WhileShuttingDown)
 {
+    RecordProperty(
+        "Description",
+        "The watchdog is serviced while run() waits for the transition to the Off Run Target, which may take much "
+        "longer than a main loop cycle.");
+
     // Given
-    // More than the component event queue can hold (capacity == number of OS processes * 3; makeMinimalConfig has a
-    // single component)
-    constexpr int kNumRecoveryRequests = 16;
+    // The process never reports its termination, so the shutdown waits for the shutdown timeout of the component.
+    std::atomic<bool> process_started{false};
+    std::atomic<bool> termination_requested{false};
+    std::atomic<std::uint32_t> services_while_shutting_down{0U};
+    ON_CALL(*process_interface_, startProcess)
+        .WillByDefault([this, &process_started](auto& pid, auto& sync, auto&&...) {
+            pid = kMockPid;
+            sync = sync_;
+            process_started = true;
+            return osal::OsalReturnType::kSuccess;
+        });
+    ON_CALL(*process_interface_, requestTermination).WillByDefault([&termination_requested](auto&&...) {
+        termination_requested = true;
+        return osal::OsalReturnType::kSuccess;
+    });
 
     // Expected
     expectNormalStartup();
-    EXPECT_CALL(*watchdog_, fireWatchdogReaction()).Times(AtLeast(1));
-    EXPECT_CALL(*watchdog_, serviceWatchdog()).Times(AtLeast(1)).WillRepeatedly([this]() {
-        process_group_manager_->cancel();
+    EXPECT_CALL(*watchdog_, serviceWatchdog()).WillRepeatedly([&]() {
+        if (termination_requested)
+        {
+            ++services_while_shutting_down;
+        }
+        else if (process_started)
+        {
+            // Leave the main loop, so that the shutdown begins.
+            process_group_manager_->cancel();
+        }
     });
-    EXPECT_CALL(*watchdog_, disable()).Times(1);
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
 
     // When
     ASSERT_TRUE(process_group_manager_->initialize());
-
-    // Deliver more recovery requests than the component event queue can hold,
-    // forcing the queue to drop events and latch its sticky overflow flag.
-    // run() observes the overflow and fires the watchdog reaction.
-    ASSERT_TRUE(recovery_callback_);
-    for (int i = 0; i < kNumRecoveryRequests; ++i)
-    {
-        recovery_callback_(IdentifierHash{"overflow_probe"});
-    }
-
-    auto run_result = process_group_manager_->run();
+    const auto run_result = process_group_manager_->run();
 
     // Then
     EXPECT_TRUE(run_result);
+    EXPECT_TRUE(termination_requested);
+    // The shutdown takes at least the shutdown timeout of the component (500 ms) and the wait services the watchdog
+    // about every 10 ms. Only a few services are required, to stay robust against slow test machines.
+    EXPECT_GE(services_while_shutting_down.load(), 10U);
 }
 
-TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogDisabled_WhenDeinitializeCalled)
+/// @brief Tests in which the Launch Manager terminates. gtest runs test suites ending in "DeathTest" first.
+class ProcessGroupManagerWatchdogDeathTest : public ProcessGroupManagerWatchdogTest
+{
+  protected:
+    void SetUp() override
+    {
+        RecordProperty("TestType", "unit-test");
+        RecordProperty("DerivationTechnique", "explorative-testing");
+    }
+
+    void TearDown() override
+    {
+        // Nothing was created in this process.
+    }
+};
+
+TEST_F(
+    ProcessGroupManagerWatchdogDeathTest,
+    GivenMinimalConfig_ExpectCriticalError_WhenRecoveryClientOverflowsDuringRunCall)
+{
+    // Given
+    // One more than the component event queue can hold (makeMinimalConfig has a single component)
+    constexpr std::size_t kNumRecoveryRequests = ComponentEventQueue::capacityFor(1U) + 1U;
+
+    // The ProcessGroupManager runs worker threads, so the death test re-executes the test binary instead of forking.
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+
+    // Expected
+    // onCriticalError() does not return (the default implementation aborts), so run() does not return either and the
+    // watchdog is not serviced anymore. The mock behaves the same and names the error type, so the death can be
+    // attributed to the expected critical error.
+    EXPECT_DEATH(
+        {
+            ProcessGroupManagerWatchdogTest::SetUp();
+            expectNormalStartup();
+            MockCriticalError critical_error;
+            EXPECT_CALL(critical_error, onCriticalError(CriticalErrorType::kQueueOverflow, _));
+            // The overflow is detected before the watchdog is serviced. If the critical error is missing, leave run()
+            // on the first serviceWatchdog(), so that the test fails ("failed to die") instead of running forever.
+            EXPECT_CALL(*watchdog_, serviceWatchdog()).WillRepeatedly([this]() {
+                process_group_manager_->cancel();
+            });
+
+            // When
+            static_cast<void>(process_group_manager_->initialize());
+
+            // Deliver more recovery requests than the component event queue can hold,
+            // forcing the queue to drop events and latch its sticky overflow flag.
+            // run() observes the overflow and reports a critical error.
+            for (std::size_t i = 0U; i < kNumRecoveryRequests; ++i)
+            {
+                recovery_callback_(IdentifierHash{"comp_a"}, std::chrono::nanoseconds{0});
+            }
+
+            static_cast<void>(process_group_manager_->run());
+        },
+        "onCriticalError\\(QueueOverflow\\)");
+}
+
+TEST_F(ProcessGroupManagerWatchdogTest, GivenWatchdogInitFails_ExpectInitializeFails)
+{
+    // Expected
+    EXPECT_CALL(*alive_monitor_, init()).WillOnce(Return(true));
+    EXPECT_CALL(*alive_monitor_, startMonitoring());
+    EXPECT_CALL(*watchdog_, init()).WillOnce(Return(false));
+    // deinitialize() is called in TearDown() even though initialize() failed
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
+    EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
+
+    // When
+    auto initialize_result = process_group_manager_->initialize();
+
+    // Then
+    EXPECT_FALSE(initialize_result);
+}
+
+TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogDeinitialized_WhenDeinitializeCalled)
 {
     // Expected
     expectNormalStartup();
     // We are explicitly calling deinitialize() in this test for readability,
-    // so disable() and stop() are expected to be called twice: once in deinitialize() and once in TearDown().
-    EXPECT_CALL(*watchdog_, disable()).Times(2);
+    // so deinit() and stop() are expected to be called twice: once in deinitialize() and once in TearDown().
+    EXPECT_CALL(*watchdog_, deinit()).Times(2);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(2);
 
     // When
@@ -258,15 +371,33 @@ TEST_F(ProcessGroupManagerWatchdogTest, GivenMinimalConfig_ExpectWatchdogDisable
     process_group_manager_->deinitialize();
 }
 
-TEST_F(ProcessGroupManagerWatchdogTest, GetActiveRunTargetAndSetRequestedRunTargetDuringRun)
+class ProcessGroupManagerReportingTest : public ProcessGroupManagerWatchdogTest
+{
+  protected:
+    ApplicationType applicationType() const override
+    {
+        return ApplicationType::Reporting;
+    }
+};
+
+TEST_F(ProcessGroupManagerReportingTest, GetActiveRunTargetAndSetRequestedRunTargetDuringRun)
 {
     RecordProperty(
         "Description",
         "Verify getActiveRunTarget and setRequestedRunTarget complete correctly via event queue during run().");
     expectNormalStartup();
     EXPECT_CALL(*watchdog_, serviceWatchdog()).Times(AtLeast(1));
-    EXPECT_CALL(*watchdog_, disable()).Times(1);
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
+
+    // mocks the waitForkRunning and waits inside so that code while PGM is
+    // in transition can be tested
+    std::promise<void> release_running;
+    auto release_future = release_running.get_future().share();
+    ON_CALL(*process_interface_, waitForkRunning).WillByDefault([release_future](auto&&...) {
+        release_future.wait();
+        return osal::OsalReturnType::kSuccess;
+    });
 
     ASSERT_TRUE(process_group_manager_->initialize());
 
@@ -278,21 +409,22 @@ TEST_F(ProcessGroupManagerWatchdogTest, GetActiveRunTargetAndSetRequestedRunTarg
     EXPECT_FALSE(active_result.has_value());
     EXPECT_EQ(active_result.error(), ExecErrc::kActivationInProgress);
 
-    auto set_result = process_group_manager_->setRequestedRunTarget(IdentifierHash{"InvalidTarget"});
+    auto set_result = process_group_manager_->setRequestedRunTarget(IdentifierHash{"InvalidTarget"}, false);
     EXPECT_FALSE(set_result.has_value());
     EXPECT_EQ(set_result.error(), ExecErrc::kRunTargetDoesntExist);
 
+    release_running.set_value();
     process_group_manager_->cancel();
     run_thread.join();
 }
 
-TEST_F(ProcessGroupManagerWatchdogTest, GetActiveRunTargetWhenStoppedReturnsFailedErrorPromptly)
+TEST_F(ProcessGroupManagerWatchdogTest, GetActiveRunTargetWhenStoppedReturnsShuttingDownErrorPromptly)
 {
     RecordProperty(
         "Description",
         "Verify getActiveRunTarget and setRequestedRunTarget return error promptly without deadlock when stopped.");
     expectNormalStartup();
-    EXPECT_CALL(*watchdog_, disable()).Times(2);
+    EXPECT_CALL(*watchdog_, deinit()).Times(2);
     EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(2);
 
     ASSERT_TRUE(process_group_manager_->initialize());
@@ -300,11 +432,47 @@ TEST_F(ProcessGroupManagerWatchdogTest, GetActiveRunTargetWhenStoppedReturnsFail
 
     auto active_result = process_group_manager_->getActiveRunTarget();
     EXPECT_FALSE(active_result.has_value());
-    EXPECT_EQ(active_result.error(), ExecErrc::kFailed);
+    EXPECT_EQ(active_result.error(), ExecErrc::kShuttingDown);
 
-    auto set_result = process_group_manager_->setRequestedRunTarget(IdentifierHash{"Startup"});
+    auto set_result = process_group_manager_->setRequestedRunTarget(IdentifierHash{"Startup"}, false);
     EXPECT_FALSE(set_result.has_value());
-    EXPECT_EQ(set_result.error(), ExecErrc::kFailed);
+    EXPECT_EQ(set_result.error(), ExecErrc::kShuttingDown);
+}
+
+TEST_F(ProcessGroupManagerReportingTest, RequestsAfterRunExitedReturnShuttingDown)
+{
+    RecordProperty(
+        "Description",
+        "Verify getActiveRunTarget and setRequestedRunTarget return kShuttingDown after run() has exited.");
+    expectNormalStartup();
+    EXPECT_CALL(*watchdog_, serviceWatchdog()).Times(AnyNumber());
+    EXPECT_CALL(*watchdog_, deinit()).Times(1);
+    EXPECT_CALL(*alive_monitor_, stopMonitoring()).Times(1);
+
+    std::promise<void> release_running;
+    auto release_future = release_running.get_future().share();
+    ON_CALL(*process_interface_, waitForkRunning).WillByDefault([release_future](auto&&...) {
+        release_future.wait();
+        return osal::OsalReturnType::kSuccess;
+    });
+
+    ASSERT_TRUE(process_group_manager_->initialize());
+
+    std::thread run_thread([this]() {
+        process_group_manager_->run();
+    });
+
+    release_running.set_value();
+    process_group_manager_->cancel();
+    run_thread.join();
+
+    auto set_result = process_group_manager_->setRequestedRunTarget(IdentifierHash{"Startup"}, false);
+    EXPECT_FALSE(set_result.has_value());
+    EXPECT_EQ(set_result.error(), ExecErrc::kShuttingDown);
+
+    auto active_result = process_group_manager_->getActiveRunTarget();
+    EXPECT_FALSE(active_result.has_value());
+    EXPECT_EQ(active_result.error(), ExecErrc::kShuttingDown);
 }
 
 }  // namespace

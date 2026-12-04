@@ -11,17 +11,26 @@
  * SPDX-License-Identifier: Apache-2.0
  ********************************************************************************/
 
+#include <score/mw/lifecycle/ilm_control.hpp>
+#include <score/mw/lifecycle/report_running.h>
+#include <score/span.hpp>
 #include <unistd.h>
+#include <stdlib.h>
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <memory>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "score/mw/com/runtime.h"
+#include "score/mw/lifecycle/fixed_string.hpp"
+#include "score/mw/lifecycle/run_target_activation_source.hpp"
+#include "score/result/error.h"
+#include "score/result/result.h"
 #include "score/string_manipulation/arguments/arguments.h"
-#include <score/mw/lifecycle/ilm_control.hpp>
-#include <score/mw/lifecycle/report_running.h>
 
 using namespace std::literals::chrono_literals;
 
@@ -29,11 +38,11 @@ using namespace std::literals::chrono_literals;
 std::atomic<bool> startup_finished{false};
 
 /// Used if a termination was requested from a signal.
-std::atomic<bool> exitRequested{false};
+volatile std::sig_atomic_t exitRequested{0};
 
-void signalHandler(int signal)
+void signalHandler(int /*signal*/)
 {
-    exitRequested = true;
+    exitRequested = 1;
 }
 
 int main(int argc, const char* argv[])
@@ -41,8 +50,12 @@ int main(int argc, const char* argv[])
     // initialize com, needed if you are giving the mw_conf.json as an argument
     score::mw::com::runtime::InitializeRuntime(score::string_manipulation::GetArguments(argc, argv));
 
-    // register signal handler and assert success
-    assert(signal(SIGTERM, signalHandler));
+    // register signal handler
+    if (std::signal(SIGTERM, signalHandler) == SIG_ERR)
+    {
+        std::cerr << "Failed to register SIGTERM handler" << std::endl;
+        return EXIT_FAILURE;
+    }
 
     // report running to LM
     score::mw::lifecycle::report_running();
@@ -79,13 +92,8 @@ int main(int argc, const char* argv[])
         return EXIT_FAILURE;
     }
 
-    while (startup_finished.load())
-    {
-        std::this_thread::sleep_for(100ms);
-    }
-
-    // activate a different run target
-    const auto result = client->activate_run_target(score::mw::lifecycle::RunTargetName{"Running"}, true);
+    // This activation will be queued until the initial run target activation is complete
+    const auto result = client->activate_run_target(score::mw::lifecycle::RunTargetName{"Running"}, false);
     if (result.has_value())
     {
         std::cout << "Successfully requested Run Target " << std::endl;
@@ -97,7 +105,7 @@ int main(int argc, const char* argv[])
     }
 
     // wait until lm wants to terminate
-    while (!exitRequested)
+    while (exitRequested == 0)
     {
         pause();
     }

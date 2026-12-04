@@ -14,7 +14,10 @@
 #ifndef SCORE_LCM_EMPTY_STOP_ACTION_HPP_INCLUDED
 #define SCORE_LCM_EMPTY_STOP_ACTION_HPP_INCLUDED
 
+#include "score/mw/launch_manager/process_group_manager/details/handle.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/icomponent.hpp"
 #include "score/mw/launch_manager/process_group_manager/details/stop_action/istop_action.hpp"
+#include "score/result/result.h"
 
 namespace score::mw::lifecycle::internal
 {
@@ -27,7 +30,7 @@ class EmptyStopAction final : public IStopAction
     /// @param stop_token Token which can be used to interrupt the action.
     /// @param handle The resource to act upon.
     /// @return Always successful.
-    Result<IComponent::RequestState> stop(cpp::stop_token stop_token, const Handle&) const override;
+    Result<IComponent::RequestResult> stop(cpp::stop_token stop_token, const Handle&) const override;
 };
 
 }  // namespace score::mw::lifecycle::internal

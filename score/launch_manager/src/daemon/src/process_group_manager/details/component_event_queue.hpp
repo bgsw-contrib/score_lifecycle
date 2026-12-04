@@ -31,10 +31,37 @@ namespace score::mw::lifecycle::internal
 class ComponentEventQueue final : public IComponentEventPublisherConsumer
 {
   public:
-    explicit ComponentEventQueue(std::size_t components) : queue_(components * 3U), capacity_(components * 3U)
+    /// @brief Capacity of a queue for the given number of components.
+    /// @details Overflowing the queue is a critical error, so the capacity covers the worst case of events that can
+    /// be queued before the main thread drains the queue.
+    static constexpr std::size_t capacityFor(std::size_t components) noexcept
+    {
+        /// @brief Maximum number of control requests (GetActiveRunTarget, SetRequestedRunTarget) queued at the same
+        /// time.
+        constexpr std::size_t kMaxConcurrentControlRequests = 2U;
+        // One result per job (activate, deactivate or recover) for each component
+        constexpr std::size_t kJobResultsPerComponent = 1U;
+        // UnexpectedTermination events, at most one per component
+        constexpr std::size_t kTerminationsPerComponent = 1U;
+        // SupervisionFailure events, at most one per component
+        constexpr std::size_t kSupervisionFailuresPerComponent = 1U;
+        // Generic buffer, one spare slot per component
+        constexpr std::size_t kBufferEventsPerComponent = 1U;
+
+        constexpr std::size_t kEventsPerComponent = kJobResultsPerComponent + kTerminationsPerComponent +
+                                                    kSupervisionFailuresPerComponent + kBufferEventsPerComponent;
+
+        return (components * kEventsPerComponent) + kMaxConcurrentControlRequests;
+    }
+
+    /// @brief Creates a queue that holds the worst case number of events for the given number of components.
+    /// @param components Number of components the queue serves.
+    explicit ComponentEventQueue(std::size_t components)
+        : queue_(capacityFor(components)), capacity_(capacityFor(components))
     {
     }
 
+    /// @brief Stops the queue so that no thread stays blocked in waitForEvents().
     ~ComponentEventQueue()
     {
         stop();
@@ -47,6 +74,7 @@ class ComponentEventQueue final : public IComponentEventPublisherConsumer
 
     /// @brief Enqueues an event. If the queue is full, the event is dropped immediately and
     /// getOverflow() will subsequently return true.
+    /// @param event Event to transfer to the main thread.
     /// @returns False if the event is dropped.
     [[nodiscard]] bool push(ComponentEvent&& event) override
     {
@@ -98,8 +126,11 @@ class ComponentEventQueue final : public IComponentEventPublisherConsumer
     }
 
   private:
+    /// @brief Bounded queue transferring events from producer threads to the main thread.
     mw::lifecycle::internal::MpscBoundedQueue<ComponentEvent> queue_;
+    /// @brief Maximum number of events that can be queued.
     std::size_t capacity_;
+    /// @brief Sticky flag indicating that an event was dropped because the queue was full.
     std::atomic<bool> overflow_{false};
 };
 

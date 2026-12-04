@@ -34,13 +34,12 @@ def gen_lifecycle_config(
     total_process_count = cppprocesses + rustprocesses
 
     config = {
-        "schema_version": 1,
+        "schema_version": 2,
         "defaults": {
             "deployment_config": {
                 "bin_dir": "/opt",
                 "ready_timeout_ms": 2000,
                 "shutdown_timeout_ms": 2000,
-                "ready_recovery_action": {"restart": {"number_of_attempts": 0}},
                 "recovery_action": {"switch_run_target": {"run_target": "Startup"}},
                 "environmental_variables": {"LD_LIBRARY_PATH": "/opt/lib"},
                 "sandbox": {
@@ -94,9 +93,9 @@ def gen_lifecycle_config(
     # --- Supervised demo processes ---
     for i in range(total_process_count):
         if i >= cppprocesses:
-            binary = "supervision_demo/rust_supervised_app"
+            binary = "supervision_demo/rust_health_monitor_supervised_app"
         else:
-            binary = "supervision_demo/cpp_supervised_app"
+            binary = "supervision_demo/cpp_health_monitor_supervised_app"
 
         comp_name = f"demo_app{i}"
         config["components"][comp_name] = {

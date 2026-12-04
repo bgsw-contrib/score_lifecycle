@@ -17,7 +17,7 @@ load("//tests/utils/bazel:unit_test.bzl", "lm_cc_test")
 package(default_visibility = ["//visibility:public"])
 
 alias(
-    name = "launch_manager_schema",
+    name = "schema",
     actual = "//score/launch_manager/src/daemon/src/configuration/config_schema:launch_manager.schema.json",
 )
 
@@ -56,6 +56,12 @@ alias(
     actual = "//score/launch_manager/src/daemon:launch_manager",
 )
 
+# Interface for custom watchdog implementations, selected with --@score_lifecycle//config:watchdog_impl
+alias(
+    name = "watchdog_interface_cc",
+    actual = "//score/launch_manager/src/daemon/src/watchdog:iwatchdog",
+)
+
 cc_library(
     name = "error",
     hdrs = ["src/execution_error.h"],
@@ -76,8 +82,7 @@ cc_library(
     strip_include_prefix = "/score/launch_manager/src",
     visibility = ["//score/launch_manager:__subpackages__"],
     deps = [
-        ":error",
-        "//score/launch_manager/src/daemon/src/common:identifier_hash",
+        "@score_baselibs//score/result",
     ],
 )
 
@@ -159,7 +164,7 @@ docs_bundle(
         ":lifecycle_cc",
         ":lifecycle_rust",
     ],
-    data = ["//score/launch_manager/src/daemon/src/configuration/config_schema:config_schema_files"],
+    data = [":schema"],
     primary_need_id = "comp__lifecycle_launch_manager",
     source_dir = "docs",
     visibility = ["//visibility:public"],
@@ -167,9 +172,7 @@ docs_bundle(
 
 docs_bundle(
     name = "product_documentation",
-    data = [
-        "//score/launch_manager/src/daemon/src/configuration/config_schema:config_schema_files",
-    ],
+    data = [":schema"],
     source_dir = "docs/product_documentation",
     tags = ["manual"],
     visibility = ["//visibility:public"],

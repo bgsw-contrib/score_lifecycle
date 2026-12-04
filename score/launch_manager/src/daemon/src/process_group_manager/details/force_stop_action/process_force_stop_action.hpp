@@ -15,6 +15,8 @@
 #define SCORE_LCM_PROCESS_FORCE_STOP_ACTION_HPP_INCLUDED
 
 #include "score/mw/launch_manager/process_group_manager/details/force_stop_action/iforce_stop_action.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/handle.hpp"
+#include "score/mw/launch_manager/process_group_manager/details/icomponent.hpp"
 #include "score/mw/launch_manager/process_group_manager/iprocess.hpp"
 #include "score/result/result.h"
 
@@ -35,7 +37,7 @@ class ProcessForceStopAction final : public IForceStopAction
     /// @param stop_token Token which can be used to interrupt the action.
     /// @param handle The resource to act upon.
     /// @return Whether the action was successful, or failed with an error.
-    Result<IComponent::RequestState> forceStop(cpp::stop_token stop_token, const Handle& handle) const override;
+    Result<IComponent::RequestResult> forceStop(cpp::stop_token stop_token, const Handle& handle) const override;
 
   private:
     /// @brief The process launcher used to stop the process.

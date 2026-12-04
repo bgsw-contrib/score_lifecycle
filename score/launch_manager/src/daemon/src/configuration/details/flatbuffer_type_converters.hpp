@@ -13,22 +13,27 @@
 #ifndef FLATBUFFER_TYPE_CONVERTERS_HPP
 #define FLATBUFFER_TYPE_CONVERTERS_HPP
 
-#include "score/mw/launch_manager/configuration/config.hpp"
-#include "score/mw/launch_manager/configuration/config_loader.hpp"
-
-#include "score/launch_manager/src/daemon/src/configuration/details/lm_flatcfg_generated.h"
-
-#include "score/mw/launch_manager/common/log.hpp"
-
 #include <score/expected.hpp>
-
+#include <sys/types.h>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+#include "flatbuffers/base.h"
+#include "flatbuffers/string.h"
+#include "flatbuffers/vector.h"
+#include "score/launch_manager/src/daemon/src/configuration/details/lm_flatcfg_generated.h"
+#include "score/mw/launch_manager/common/log.hpp"
+#include "score/mw/launch_manager/configuration/component_config.hpp"
+#include "score/mw/launch_manager/configuration/config.hpp"
+#include "score/mw/launch_manager/configuration/environment_config.hpp"
+#include "score/mw/launch_manager/configuration/iconfig_loader.hpp"
+#include "score/mw/launch_manager/configuration/recovery_action_config.hpp"
 
 namespace score::mw::lifecycle::internal::configuration
 {
@@ -71,6 +76,13 @@ score::cpp::expected<TargetT, IConfigLoader::Error> validateRange(int64_t value,
 [[nodiscard]] FileExistenceState convertFileExistenceState(fb::FileExistenceState fb_state);
 /// @brief Converts a FlatBuffer SchedulingPolicy enum to a POSIX scheduling policy constant.
 [[nodiscard]] score::cpp::expected<int32_t, IConfigLoader::Error> convertSchedulingPolicy(fb::SchedulingPolicy policy);
+/// @brief Returns the platform's RLIMIT_* constant for the given flatbuffer rlimit enum value.
+[[nodiscard]] int toPlatformResource(fb::RlimitResource fb_resource);
+/// @brief Converts a FlatBuffer vector of Rlimit tables to a vector of ResourceLimit, resolving
+/// each flatbuffer rlimit entry to the platform-specific RLIMIT_* constant and special value "unlimited"
+/// to RLIM_INFINITY.
+[[nodiscard]] score::cpp::expected<std::vector<ResourceLimit>, IConfigLoader::Error> convertRlimits(
+    const ::flatbuffers::Vector<::flatbuffers::Offset<fb::Rlimit>>* vec);
 
 // --- String and vector helpers ---
 
@@ -88,13 +100,14 @@ score::cpp::expected<TargetT, IConfigLoader::Error> validateRange(int64_t value,
 
 // --- Recovery action converters ---
 
-/// @brief Converts a FlatBuffer RestartAction to a config RestartAction, or nullopt if absent.
-[[nodiscard]] score::cpp::expected<std::optional<RestartAction>, IConfigLoader::Error> convertRestartAction(
-    const fb::RestartAction* ra);
 /// @brief Converts a FlatBuffer SwitchRunTargetAction to a config SwitchRunTargetAction, or nullopt if absent.
 [[nodiscard]] std::optional<SwitchRunTargetAction> convertSwitchRunTargetAction(const fb::SwitchRunTargetAction* sa);
 /// @brief Converts a required FlatBuffer SwitchRunTargetAction; asserts if null.
 [[nodiscard]] SwitchRunTargetAction convertRequiredSwitchRunTargetAction(const fb::SwitchRunTargetAction* sa);
+/// @brief Converts a FlatBuffer RecoveryAction to a config RecoveryAction, or nullopt if absent.
+/// @return An error if not exactly one of the alternatives is set.
+[[nodiscard]] score::cpp::expected<std::optional<RecoveryAction>, IConfigLoader::Error> convertRecoveryAction(
+    const fb::RecoveryAction* ra);
 
 // --- Component converters ---
 
@@ -110,16 +123,34 @@ score::cpp::expected<TargetT, IConfigLoader::Error> validateRange(int64_t value,
 /// @brief Converts a FlatBuffer ComponentProperties to the config equivalent.
 [[nodiscard]] score::cpp::expected<ComponentProperties, IConfigLoader::Error> convertComponentProperties(
     const fb::ComponentProperties* fb_cp);
+/// @brief Range of the scheduling priorities that the OS supports for a scheduling policy.
+struct SchedulingPriorityRange
+{
+    std::int32_t min;
+    std::int32_t max;
+};
+/// @brief Scheduling priority ranges by scheduling policy. Filled while the configuration is loaded, so that the OS is
+///        asked only once for the range of each scheduling policy.
+using SchedulingPriorityRanges = std::map<std::int32_t, SchedulingPriorityRange>;
 /// @brief Converts a FlatBuffer Sandbox to the config equivalent with range validation.
-[[nodiscard]] score::cpp::expected<Sandbox, IConfigLoader::Error> convertSandbox(const fb::Sandbox* fb_sb);
+/// @param priority_ranges Scheduling priority ranges known so far, extended by the scheduling policy of the sandbox.
+[[nodiscard]] score::cpp::expected<Sandbox, IConfigLoader::Error> convertSandbox(
+    const fb::Sandbox* fb_sb,
+    SchedulingPriorityRanges& priority_ranges);
 /// @brief Converts a FlatBuffer DeploymentConfig to the config equivalent.
 /// @param binary_name Executable name relative to the configured bin_dir.
+/// @param process_arguments Arguments passed to the executable, excluding the executable path.
+/// @param priority_ranges Scheduling priority ranges known so far, see convertSandbox().
 [[nodiscard]] score::cpp::expected<DeploymentConfig, IConfigLoader::Error> convertDeploymentConfig(
     const fb::DeploymentConfig* fb_dc,
-    std::string_view binary_name);
+    std::string_view binary_name,
+    const std::vector<std::string>& process_arguments,
+    SchedulingPriorityRanges& priority_ranges);
 /// @brief Converts a single FlatBuffer Component to a ComponentConfig.
+/// @param priority_ranges Scheduling priority ranges known so far, see convertSandbox().
 [[nodiscard]] score::cpp::expected<ComponentConfig, IConfigLoader::Error> convertComponent(
-    const fb::Component* fb_comp);
+    const fb::Component* fb_comp,
+    SchedulingPriorityRanges& priority_ranges);
 /// @brief Converts a FlatBuffer vector of Components to a vector of ComponentConfig.
 [[nodiscard]] score::cpp::expected<std::vector<ComponentConfig>, IConfigLoader::Error> convertComponents(
     const ::flatbuffers::Vector<::flatbuffers::Offset<fb::Component>>* fb_components);
@@ -140,9 +171,6 @@ score::cpp::expected<TargetT, IConfigLoader::Error> validateRange(int64_t value,
 /// @brief Converts a FlatBuffer AliveSupervision to an AliveSupervisionConfig.
 [[nodiscard]] score::cpp::expected<AliveSupervisionConfig, IConfigLoader::Error> convertAliveSupervision(
     const fb::AliveSupervision* fb_as);
-/// @brief Converts a FlatBuffer Watchdog to a WatchdogConfig, or nullopt if absent.
-[[nodiscard]] score::cpp::expected<std::optional<WatchdogConfig>, IConfigLoader::Error> convertWatchdog(
-    const fb::Watchdog* fb_wd);
 
 }  // namespace score::mw::lifecycle::internal::configuration
 

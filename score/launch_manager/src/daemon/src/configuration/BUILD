@@ -39,11 +39,21 @@ cc_library(
 )
 
 cc_library(
-    name = "watchdog_config",
-    hdrs = ["watchdog_config.hpp"],
+    name = "process_command",
+    srcs = ["process_command.cpp"],
+    hdrs = ["process_command.hpp"],
     include_prefix = "score/mw/launch_manager/configuration",
     strip_include_prefix = "/score/launch_manager/src/daemon/src/configuration",
     visibility = ["//score:__subpackages__"],
+)
+
+lm_cc_test(
+    name = "process_command_UT",
+    srcs = ["process_command_UT.cpp"],
+    deps = [
+        ":process_command",
+        "@googletest//:gtest_main",
+    ],
 )
 
 cc_library(
@@ -62,6 +72,7 @@ cc_library(
     visibility = ["//score:__subpackages__"],
     deps = [
         ":environment_config",
+        ":process_command",
         ":recovery_action_config",
     ],
 )
@@ -75,8 +86,7 @@ cc_library(
     visibility = ["//score:__subpackages__"],
     deps = [
         ":component_config",
-        ":watchdog_config",
-        "@score_baselibs//score/language/futurecpp",
+        ":recovery_action_config",
     ],
 )
 
@@ -91,15 +101,15 @@ lm_cc_test(
 )
 
 cc_library(
-    name = "config_loader",
-    hdrs = ["config_loader.hpp"],
+    name = "iconfig_loader",
+    hdrs = ["iconfig_loader.hpp"],
     include_prefix = "score/mw/launch_manager/configuration",
     strip_include_prefix = "/score/launch_manager/src/daemon/src/configuration",
     visibility = ["//score:__subpackages__"],
     deps = [
         ":config",
         "@score_baselibs//score/filesystem",
-        "@score_baselibs//score/result",
+        "@score_baselibs//score/language/futurecpp",
     ],
 )
 
@@ -112,7 +122,12 @@ cc_library(
     hdrs = ["details/flatbuffer_type_converters.hpp"],
     visibility = ["//score:__subpackages__"],
     deps = [
-        ":config_loader",
+        ":component_config",
+        ":config",
+        ":environment_config",
+        ":iconfig_loader",
+        ":process_command",
+        ":recovery_action_config",
         "//score/launch_manager/src/daemon/src/common:log",
         "@score_baselibs//score/flatbuffers:flatbufferscpp",
         "@score_baselibs//score/language/futurecpp",
@@ -130,12 +145,16 @@ cc_library(
     strip_include_prefix = "/score/launch_manager/src/daemon/src/configuration",
     visibility = ["//score:__subpackages__"],
     deps = [
-        ":config_loader",
+        ":component_config",
+        ":config",
         ":flatbuffer_type_converters",
+        ":iconfig_loader",
         "//score/launch_manager/src/daemon/src/common:log",
+        "@score_baselibs//score/filesystem",
         "@score_baselibs//score/flatbuffers:flatbufferscpp",
         "@score_baselibs//score/flatbuffers:flatbufferutils",
         "@score_baselibs//score/language/futurecpp",
+        "@score_baselibs//score/os:errno",
     ],
 )
 

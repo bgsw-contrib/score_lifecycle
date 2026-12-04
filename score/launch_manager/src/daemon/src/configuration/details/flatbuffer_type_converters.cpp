@@ -13,16 +13,20 @@
 
 #include "score/launch_manager/src/daemon/src/configuration/details/flatbuffer_type_converters.hpp"
 
-#include "score/launch_manager/src/daemon/src/configuration/details/lm_flatcfg_generated.h"
-
-#include "score/mw/launch_manager/common/log.hpp"
-
 #include <sched.h>
 #include <score/assert.hpp>
+#include <sys/resource.h>
 #include <sys/types.h>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "flatbuffers/stl_emulation.h"
+#include "score/launch_manager/src/daemon/src/configuration/details/lm_flatcfg_generated.h"
+#include "score/mw/launch_manager/common/log.hpp"
+#include "score/mw/launch_manager/configuration/process_command.hpp"
 
 namespace score::mw::lifecycle::internal::configuration
 {
@@ -43,10 +47,63 @@ score::cpp::expected<T, IConfigLoader::Error> requireScalarValue(
     return *field;
 }
 
+/// @brief Reads a required scalar field and checks that it fits into TargetT.
+template <typename TargetT, typename FieldT>
+score::cpp::expected<TargetT, IConfigLoader::Error> requireScalarInRange(
+    const ::flatbuffers::Optional<FieldT>& field,
+    const std::string_view field_name)
+{
+    const auto value = requireScalarValue(field, field_name);
+    if (!value.has_value())
+    {
+        return score::cpp::make_unexpected(value.error());
+    }
+    return validateRange<TargetT>(*value, field_name);
+}
+
+/// @brief Clamps @p priority to the range the OS supports for @p policy, logging a warning if it is changed.
+/// @details Done once at load time, so all process start implementations apply the same priority. The range of
+///          each policy is only read from the OS the first time the policy is encountered.
+std::int32_t clampSchedulingPriority(
+    const std::int32_t policy,
+    const std::int32_t priority,
+    SchedulingPriorityRanges& priority_ranges)
+{
+    auto range = priority_ranges.find(policy);
+    if (range == priority_ranges.end())
+    {
+        const SchedulingPriorityRange os_range{sched_get_priority_min(policy), sched_get_priority_max(policy)};
+        range = priority_ranges.emplace(policy, os_range).first;
+    }
+    const std::int32_t min_priority = range->second.min;
+    const std::int32_t max_priority = range->second.max;
+    if (priority < min_priority)
+    {
+        LM_LOG_WARN() << "Scheduling priority" << priority << "is below minimum" << min_priority << "for policy"
+                      << policy << ", setting to minimum";
+        return min_priority;
+    }
+    if (priority > max_priority)
+    {
+        LM_LOG_WARN() << "Scheduling priority" << priority << "is above maximum" << max_priority << "for policy"
+                      << policy << ", setting to maximum";
+        return max_priority;
+    }
+    return priority;
+}
+
 template <typename T>
 std::optional<T> optionalScalarValue(const ::flatbuffers::Optional<T>& field)
 {
     return field.has_value() ? std::optional<T>{*field} : std::nullopt;
+}
+
+// Special constant representing "unlimited" for rlimit bounds.
+constexpr std::uint64_t kRlimitUnlimitedSentinel{0xFFFFFFFFFFFFFFFFULL};
+
+rlim_t resolveRlimitBound(const std::uint64_t bound) noexcept
+{
+    return bound == kRlimitUnlimitedSentinel ? RLIM_INFINITY : static_cast<rlim_t>(bound);
 }
 
 }  // anonymous namespace
@@ -106,6 +163,76 @@ score::cpp::expected<int32_t, IConfigLoader::Error> convertSchedulingPolicy(fb::
             LM_LOG_ERROR() << "Unsupported scheduling policy:" << static_cast<int>(policy);
             return score::cpp::make_unexpected(IConfigLoader::Error::InvalidFormat);
     }
+}
+
+score::cpp::expected<int32_t, IConfigLoader::Error> requireSchedulingPolicy(
+    const ::flatbuffers::Optional<fb::SchedulingPolicy>& field,
+    const std::string_view field_name)
+{
+    const auto policy = requireScalarValue(field, field_name);
+    if (!policy.has_value())
+    {
+        return score::cpp::make_unexpected(policy.error());
+    }
+    return convertSchedulingPolicy(*policy);
+}
+
+int toPlatformResource(fb::RlimitResource fb_resource)
+{
+    switch (fb_resource)
+    {
+        case fb::RlimitResource::POSIX_RLIMIT_AS:
+            return RLIMIT_AS;
+        case fb::RlimitResource::POSIX_RLIMIT_CORE:
+            return RLIMIT_CORE;
+        case fb::RlimitResource::POSIX_RLIMIT_CPU:
+            return RLIMIT_CPU;
+        case fb::RlimitResource::POSIX_RLIMIT_DATA:
+            return RLIMIT_DATA;
+        case fb::RlimitResource::POSIX_RLIMIT_FSIZE:
+            return RLIMIT_FSIZE;
+        case fb::RlimitResource::POSIX_RLIMIT_NOFILE:
+            return RLIMIT_NOFILE;
+        case fb::RlimitResource::POSIX_RLIMIT_STACK:
+            return RLIMIT_STACK;
+    }
+    SCORE_LANGUAGE_FUTURECPP_UNREACHABLE_MESSAGE("Got an unknown rlimit resource selector");
+}
+
+score::cpp::expected<std::vector<ResourceLimit>, IConfigLoader::Error> convertRlimits(
+    const ::flatbuffers::Vector<::flatbuffers::Offset<fb::Rlimit>>* vec)
+{
+    std::vector<ResourceLimit> result;
+    if (vec != nullptr)
+    {
+        result.reserve(vec->size());
+        for (const auto* rl : *vec)
+        {
+            if (rl != nullptr)
+            {
+                const auto resource = requireScalarValue(rl->resource(), "RLimit::resource");
+                if (!resource.has_value())
+                {
+                    return score::cpp::make_unexpected(resource.error());
+                }
+                const auto soft_limit = requireScalarValue(rl->soft(), "RLimit::soft");
+                if (!soft_limit.has_value())
+                {
+                    return score::cpp::make_unexpected(soft_limit.error());
+                }
+                const auto hard_limit = requireScalarValue(rl->hard(), "RLimit::hard");
+                if (!hard_limit.has_value())
+                {
+                    return score::cpp::make_unexpected(hard_limit.error());
+                }
+
+                const int platform_resource = toPlatformResource(*resource);
+                const struct ::rlimit limit{resolveRlimitBound(*soft_limit), resolveRlimitBound(*hard_limit)};
+                result.push_back(ResourceLimit{platform_resource, limit});
+            }
+        }
+    }
+    return result;
 }
 
 std::string safeString(const ::flatbuffers::String* s)
@@ -172,27 +299,6 @@ Environment convertEnvironmentalVariables(
     return result;
 }
 
-score::cpp::expected<std::optional<RestartAction>, IConfigLoader::Error> convertRestartAction(
-    const fb::RestartAction* ra)
-{
-    if (ra == nullptr)
-    {
-        return std::optional<RestartAction>{std::nullopt};
-    }
-    auto number_of_attempts = requireScalarValue(ra->number_of_attempts(), "RestartAction::number_of_attempts");
-    if (!number_of_attempts.has_value())
-    {
-        return score::cpp::make_unexpected(number_of_attempts.error());
-    }
-    auto delay_before_restart =
-        requireScalarValue(ra->delay_before_restart_ms(), "RestartAction::delay_before_restart_ms");
-    if (!delay_before_restart.has_value())
-    {
-        return score::cpp::make_unexpected(delay_before_restart.error());
-    }
-    return std::optional<RestartAction>{RestartAction{*number_of_attempts, *delay_before_restart}};
-}
-
 std::optional<SwitchRunTargetAction> convertSwitchRunTargetAction(const fb::SwitchRunTargetAction* sa)
 {
     if (sa == nullptr)
@@ -209,6 +315,27 @@ SwitchRunTargetAction convertRequiredSwitchRunTargetAction(const fb::SwitchRunTa
     SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(
         sa, "SwitchRunTargetAction must never be nullptr as it is required in the schema");
     return convertSwitchRunTargetAction(sa).value();
+}
+
+score::cpp::expected<std::optional<RecoveryAction>, IConfigLoader::Error> convertRecoveryAction(
+    const fb::RecoveryAction* ra)
+{
+    if (ra == nullptr)
+    {
+        return std::optional<RecoveryAction>{};
+    }
+    const bool has_switch = ra->switch_run_target() != nullptr;
+    const bool has_restart = ra->restart() != nullptr;
+    if (has_switch == has_restart)
+    {
+        LM_LOG_ERROR() << "RecoveryAction must have exactly one of switch_run_target or restart set";
+        return score::cpp::make_unexpected(IConfigLoader::Error::InvalidFormat);
+    }
+    if (has_switch)
+    {
+        return std::optional<RecoveryAction>{convertRequiredSwitchRunTargetAction(ra->switch_run_target())};
+    }
+    return std::optional<RecoveryAction>{RestartAction{}};
 }
 
 score::cpp::expected<ComponentAliveSupervision, IConfigLoader::Error> convertComponentAliveSupervision(
@@ -334,12 +461,8 @@ score::cpp::expected<ComponentProperties, IConfigLoader::Error> convertComponent
     if (fb_cp != nullptr)
     {
         SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(
-            fb_cp->binary_name(),
-            "ComponentProperties::binary_name must never be nullptr as it is required in the schema");
-        SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(
             fb_cp->application_profile(),
             "ComponentProperties::application_profile must never be nullptr as it is required in the schema");
-        result.binary_name = fb_cp->binary_name()->str();
         auto app_profile = convertApplicationProfile(fb_cp->application_profile());
         if (!app_profile.has_value())
         {
@@ -347,7 +470,6 @@ score::cpp::expected<ComponentProperties, IConfigLoader::Error> convertComponent
         }
         result.application_profile = std::move(*app_profile);
         result.depends_on = convertStringVector(fb_cp->depends_on());
-        result.process_arguments = convertStringVector(fb_cp->process_arguments());
         if (fb_cp->ready_condition() != nullptr)
         {
             auto ready_condition = convertReadyCondition(fb_cp->ready_condition());
@@ -361,35 +483,22 @@ score::cpp::expected<ComponentProperties, IConfigLoader::Error> convertComponent
     return result;
 }
 
-score::cpp::expected<Sandbox, IConfigLoader::Error> convertSandbox(const fb::Sandbox* fb_sb)
+score::cpp::expected<Sandbox, IConfigLoader::Error> convertSandbox(
+    const fb::Sandbox* fb_sb,
+    SchedulingPriorityRanges& priority_ranges)
 {
     SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(fb_sb, "Sandbox must never be nullptr as it is required in the schema");
-    auto fb_uid = requireScalarValue(fb_sb->uid(), "Sandbox::uid");
-    if (!fb_uid.has_value())
-    {
-        return score::cpp::make_unexpected(fb_uid.error());
-    }
-    auto fb_gid = requireScalarValue(fb_sb->gid(), "Sandbox::gid");
-    if (!fb_gid.has_value())
-    {
-        return score::cpp::make_unexpected(fb_gid.error());
-    }
-    auto uid = validateRange<uid_t>(*fb_uid, "Sandbox uid");
+    auto uid = requireScalarInRange<uid_t>(fb_sb->uid(), "Sandbox::uid");
     if (!uid.has_value())
     {
         return score::cpp::make_unexpected(uid.error());
     }
-    auto gid = validateRange<gid_t>(*fb_gid, "Sandbox gid");
+    auto gid = requireScalarInRange<gid_t>(fb_sb->gid(), "Sandbox::gid");
     if (!gid.has_value())
     {
         return score::cpp::make_unexpected(gid.error());
     }
-    auto sched_policy = requireScalarValue(fb_sb->scheduling_policy(), "Sandbox::scheduling_policy");
-    if (!sched_policy.has_value())
-    {
-        return score::cpp::make_unexpected(sched_policy.error());
-    }
-    auto scheduling_policy = convertSchedulingPolicy(*sched_policy);
+    auto scheduling_policy = requireSchedulingPolicy(fb_sb->scheduling_policy(), "Sandbox::scheduling_policy");
     if (!scheduling_policy.has_value())
     {
         return score::cpp::make_unexpected(scheduling_policy.error());
@@ -399,29 +508,35 @@ score::cpp::expected<Sandbox, IConfigLoader::Error> convertSandbox(const fb::San
     {
         return score::cpp::make_unexpected(scheduling_priority.error());
     }
-    Sandbox result{};
-    result.uid = *uid;
-    result.gid = *gid;
     auto supplementary_gids = convertGidVector(fb_sb->supplementary_group_ids());
     if (!supplementary_gids.has_value())
     {
         return score::cpp::make_unexpected(supplementary_gids.error());
     }
+    Sandbox result{};
+    result.uid = *uid;
+    result.gid = *gid;
     result.supplementary_group_ids = std::move(*supplementary_gids);
     result.security_policy = fb_sb->security_policy() != nullptr
                                  ? std::optional<std::string>{fb_sb->security_policy()->str()}
                                  : std::nullopt;
     result.scheduling_policy = *scheduling_policy;
-    result.scheduling_priority = *scheduling_priority;
-    result.max_memory_usage = optionalScalarValue(fb_sb->max_memory_usage());
-    result.max_cpu_usage = optionalScalarValue(fb_sb->max_cpu_usage());
+    result.scheduling_priority = clampSchedulingPriority(*scheduling_policy, *scheduling_priority, priority_ranges);
+    auto rlimits = convertRlimits(fb_sb->rlimits());
+    if (!rlimits.has_value())
+    {
+        return score::cpp::make_unexpected(rlimits.error());
+    }
+    result.rlimits = std::move(*rlimits);
     result.affinity_mask = optionalScalarValue(fb_sb->affinity_mask());
     return result;
 }
 
 score::cpp::expected<DeploymentConfig, IConfigLoader::Error> convertDeploymentConfig(
     const fb::DeploymentConfig* fb_dc,
-    std::string_view binary_name)
+    std::string_view binary_name,
+    const std::vector<std::string>& process_arguments,
+    SchedulingPriorityRanges& priority_ranges)
 {
     DeploymentConfig result{};
     if (fb_dc != nullptr)
@@ -444,19 +559,38 @@ score::cpp::expected<DeploymentConfig, IConfigLoader::Error> convertDeploymentCo
         {
             return score::cpp::make_unexpected(shutdown_timeout.error());
         }
+        auto activation_attempts =
+            requireScalarValue(fb_dc->activation_attempts(), "DeploymentConfig::activation_attempts");
+        if (!activation_attempts.has_value())
+        {
+            return score::cpp::make_unexpected(activation_attempts.error());
+        }
+        if (*activation_attempts == 0U)
+        {
+            LM_LOG_ERROR() << "DeploymentConfig::activation_attempts must be at least 1";
+            return score::cpp::make_unexpected(IConfigLoader::Error::InvalidFormat);
+        }
+        auto activation_retry_delay_ms =
+            requireScalarValue(fb_dc->activation_retry_delay_ms(), "DeploymentConfig::activation_retry_delay_ms");
+        if (!activation_retry_delay_ms.has_value())
+        {
+            return score::cpp::make_unexpected(activation_retry_delay_ms.error());
+        }
         result.ready_timeout_ms = *ready_timeout;
         result.shutdown_timeout_ms = *shutdown_timeout;
         result.environmental_variables = convertEnvironmentalVariables(fb_dc->environmental_variables());
-        result.executable_path = fb_dc->bin_dir()->str() + "/" + std::string{binary_name};
+        result.process_command =
+            ProcessCommand{fb_dc->bin_dir()->str() + "/" + std::string{binary_name}, process_arguments};
         result.working_dir = fb_dc->working_dir()->str();
-        auto ready_recovery = convertRestartAction(fb_dc->ready_recovery_action());
-        if (!ready_recovery.has_value())
+        result.activation_attempts = *activation_attempts;
+        result.activation_retry_delay_ms = *activation_retry_delay_ms;
+        auto recovery_action = convertRecoveryAction(fb_dc->recovery_action());
+        if (!recovery_action.has_value())
         {
-            return score::cpp::make_unexpected(ready_recovery.error());
+            return score::cpp::make_unexpected(recovery_action.error());
         }
-        result.ready_recovery_action = std::move(*ready_recovery);
-        result.recovery_action = convertSwitchRunTargetAction(fb_dc->recovery_action());
-        auto sandbox = convertSandbox(fb_dc->sandbox());
+        result.recovery_action = std::move(*recovery_action);
+        auto sandbox = convertSandbox(fb_dc->sandbox(), priority_ranges);
         if (!sandbox.has_value())
         {
             return score::cpp::make_unexpected(sandbox.error());
@@ -466,7 +600,9 @@ score::cpp::expected<DeploymentConfig, IConfigLoader::Error> convertDeploymentCo
     return result;
 }
 
-score::cpp::expected<ComponentConfig, IConfigLoader::Error> convertComponent(const fb::Component* fb_comp)
+score::cpp::expected<ComponentConfig, IConfigLoader::Error> convertComponent(
+    const fb::Component* fb_comp,
+    SchedulingPriorityRanges& priority_ranges)
 {
     ComponentConfig result{};
     if (fb_comp != nullptr)
@@ -480,7 +616,6 @@ score::cpp::expected<ComponentConfig, IConfigLoader::Error> convertComponent(con
             fb_comp->deployment_config(),
             "Component::deployment_config must never be nullptr as it is required in the schema");
         result.name = fb_comp->name()->str();
-        result.description = safeString(fb_comp->description());
         auto component_properties = convertComponentProperties(fb_comp->component_properties());
         if (!component_properties.has_value())
         {
@@ -488,8 +623,14 @@ score::cpp::expected<ComponentConfig, IConfigLoader::Error> convertComponent(con
             return score::cpp::make_unexpected(component_properties.error());
         }
         result.component_properties = std::move(*component_properties);
-        auto deployment_config =
-            convertDeploymentConfig(fb_comp->deployment_config(), result.component_properties.binary_name);
+        SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(
+            fb_comp->component_properties()->binary_name(),
+            "ComponentProperties::binary_name must never be nullptr as it is required in the schema");
+        auto deployment_config = convertDeploymentConfig(
+            fb_comp->deployment_config(),
+            fb_comp->component_properties()->binary_name()->string_view(),
+            convertStringVector(fb_comp->component_properties()->process_arguments()),
+            priority_ranges);
         if (!deployment_config.has_value())
         {
             LM_LOG_ERROR() << "Invalid deployment_config for Component '" << result.name << "'";
@@ -517,7 +658,6 @@ score::cpp::expected<RunTargetConfig, IConfigLoader::Error> convertRunTarget(con
             return score::cpp::make_unexpected(transition_timeout.error());
         }
         result.name = fb_rt->name()->str();
-        result.description = safeString(fb_rt->description());
         result.depends_on = convertStringVector(fb_rt->depends_on());
         result.transition_timeout_ms = *transition_timeout;
         result.recovery_action = convertRequiredSwitchRunTargetAction(fb_rt->recovery_action());
@@ -537,7 +677,6 @@ score::cpp::expected<FallbackRunTargetConfig, IConfigLoader::Error> convertFallb
         {
             return score::cpp::make_unexpected(transition_timeout.error());
         }
-        result.description = safeString(fb_frt->description());
         result.depends_on = convertStringVector(fb_frt->depends_on());
         result.transition_timeout_ms = *transition_timeout;
     }
@@ -559,48 +698,18 @@ score::cpp::expected<AliveSupervisionConfig, IConfigLoader::Error> convertAliveS
     return AliveSupervisionConfig{*evaluation_cycle};
 }
 
-score::cpp::expected<std::optional<WatchdogConfig>, IConfigLoader::Error> convertWatchdog(const fb::Watchdog* fb_wd)
-{
-    if (fb_wd == nullptr)
-    {
-        return std::optional<WatchdogConfig>{std::nullopt};
-    }
-    SCORE_LANGUAGE_FUTURECPP_ASSERT_PRD_MESSAGE(
-        fb_wd->device_file_path(), "Watchdog::device_file_path must never be nullptr as it is required in the schema");
-    auto max_timeout = requireScalarValue(fb_wd->max_timeout_ms(), "Watchdog::max_timeout_ms");
-    if (!max_timeout.has_value())
-    {
-        return score::cpp::make_unexpected(max_timeout.error());
-    }
-    auto deactivate_on_shutdown =
-        requireScalarValue(fb_wd->deactivate_on_shutdown(), "Watchdog::deactivate_on_shutdown");
-    if (!deactivate_on_shutdown.has_value())
-    {
-        return score::cpp::make_unexpected(deactivate_on_shutdown.error());
-    }
-    auto require_magic_close = requireScalarValue(fb_wd->require_magic_close(), "Watchdog::require_magic_close");
-    if (!require_magic_close.has_value())
-    {
-        return score::cpp::make_unexpected(require_magic_close.error());
-    }
-    WatchdogConfig result{};
-    result.device_file_path = fb_wd->device_file_path()->str();
-    result.max_timeout_ms = *max_timeout;
-    result.deactivate_on_shutdown = *deactivate_on_shutdown;
-    result.require_magic_close = *require_magic_close;
-    return std::optional<WatchdogConfig>{std::move(result)};
-}
-
 score::cpp::expected<std::vector<ComponentConfig>, IConfigLoader::Error> convertComponents(
     const ::flatbuffers::Vector<::flatbuffers::Offset<fb::Component>>* fb_components)
 {
     std::vector<ComponentConfig> components;
     components.reserve(fb_components->size());
+    // Shared by all components, so the OS is asked only once for the priority range of each scheduling policy.
+    SchedulingPriorityRanges priority_ranges;
     for (const auto* comp : *fb_components)
     {
         if (comp != nullptr)
         {
-            auto component = convertComponent(comp);
+            auto component = convertComponent(comp, priority_ranges);
             if (!component.has_value())
             {
                 LM_LOG_ERROR() << "Failed to load configuration for Component '" << safeString(comp->name()) << "'";

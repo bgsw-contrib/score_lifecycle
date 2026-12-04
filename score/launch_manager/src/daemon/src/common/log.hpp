@@ -16,7 +16,6 @@
 
 #include <chrono>
 #include <cstring>
-
 // Compile time switch to use different logging subsystems.
 // Parts of LM code will be compiled into different binaries, think IPC between Lifecycle client library and LM daemon.
 // In this situation, this code will need to inherit logging mechanism of the binary file.
@@ -32,6 +31,7 @@ struct TIMESTAMP_MS
 
 #ifdef LC_LOG_SCORE_MW_LOG
 
+#include "score/mw/log/log_stream.h"  // IWYU pragma: export
 #include "score/mw/log/logger.h"
 
 namespace score::mw::lifecycle::internal
@@ -60,6 +60,8 @@ inline score::mw::log::LogStream& operator<<(score::mw::log::LogStream& out, TIM
 #else  // LC_LOG_SCORE_MW_LOG
 
 // The only other solution supported is console logging.
+#include <score/assert.hpp>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
@@ -78,8 +80,29 @@ enum class LogLevel
     kVerbose = 5,
 };
 
-inline LogLevel GetLevelFromEnv()
+inline std::uint8_t Verbosity(const LogLevel level)
 {
+    switch (level)
+    {
+        case LogLevel::kFatal:
+            return 0U;
+        case LogLevel::kError:
+            return 1U;
+        case LogLevel::kWarn:
+            return 2U;
+        case LogLevel::kInfo:
+            return 3U;
+        case LogLevel::kDebug:
+            return 4U;
+        case LogLevel::kVerbose:
+            return 5U;
+    }
+    SCORE_LANGUAGE_FUTURECPP_UNREACHABLE_MESSAGE("Invalid LogLevel");
+}
+
+inline std::uint8_t GetVerbosityFromEnv()
+{
+    const std::uint8_t default_verbosity = Verbosity(LogLevel::kInfo);
     if (const char* levelStr = std::getenv("LC_STDOUT_LOG_LEVEL"))
     {
         std::string_view levelSv{levelStr};
@@ -90,28 +113,21 @@ inline LogLevel GetLevelFromEnv()
         }
         catch (...)
         {
-            return LogLevel::kInfo;
+            return default_verbosity;
         }
 
-        if (logLevelTmp >= static_cast<int>(LogLevel::kFatal) && logLevelTmp <= static_cast<int>(LogLevel::kVerbose))
+        if ((logLevelTmp >= Verbosity(LogLevel::kFatal)) && (logLevelTmp <= Verbosity(LogLevel::kVerbose)))
         {
-            return LogLevel(logLevelTmp);
-        }
-        else
-        {
-            return LogLevel::kInfo;
+            return static_cast<std::uint8_t>(logLevelTmp);
         }
     }
-    else
-    {
-        return LogLevel::kInfo;
-    }
+    return default_verbosity;
 }
 
-static LogLevel GetLevel()
+inline bool IsLevelEnabled(const LogLevel level)
 {
-    const static LogLevel logLevel = GetLevelFromEnv();
-    return logLevel;
+    const static std::uint8_t verbosity = GetVerbosityFromEnv();
+    return verbosity >= Verbosity(level);
 }
 
 inline std::ostream& operator<<(std::ostream& os, const std::tm* now)
@@ -170,20 +186,20 @@ class Logger
 {
   public:
     Logger(std::string_view f_context, std::string_view f_description)
-        : ctxId_(f_context), ctxDescription_{f_description}
+        : ctx_id_(f_context), ctx_description_{f_description}
     {
     }
 
     Stream LogFatal() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kFatal)
+        if (IsLevelEnabled(LogLevel::kFatal))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << check_it_ << text_color_ << &now << appId_ << ctxId_ << "FATAL:   [";
+            stream << check_it_ << text_color_ << &now << app_id_ << ctx_id_ << "FATAL:   [";
         }
         return stream;
     }
@@ -191,13 +207,13 @@ class Logger
     Stream LogError() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kError)
+        if (IsLevelEnabled(LogLevel::kError))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << check_it_ << text_color_ << &now << appId_ << ctxId_ << "ERROR:   [";
+            stream << check_it_ << text_color_ << &now << app_id_ << ctx_id_ << "ERROR:   [";
         }
 
         return stream;
@@ -206,13 +222,13 @@ class Logger
     Stream LogWarn() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kWarn)
+        if (IsLevelEnabled(LogLevel::kWarn))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << check_it_ << text_color_ << &now << appId_ << ctxId_ << "WARNING: [";
+            stream << check_it_ << text_color_ << &now << app_id_ << ctx_id_ << "WARNING: [";
         }
         return stream;
     }
@@ -220,13 +236,13 @@ class Logger
     Stream LogInfo() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kInfo)
+        if (IsLevelEnabled(LogLevel::kInfo))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << text_color_ << &now << appId_ << ctxId_ << "INFO:    [";
+            stream << text_color_ << &now << app_id_ << ctx_id_ << "INFO:    [";
         }
         return stream;
     }
@@ -234,13 +250,13 @@ class Logger
     Stream LogDebug() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kDebug)
+        if (IsLevelEnabled(LogLevel::kDebug))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << text_color_ << &now << appId_ << ctxId_ << "DEBUG:  [";
+            stream << text_color_ << &now << app_id_ << ctx_id_ << "DEBUG:  [";
         }
         return stream;
     }
@@ -248,21 +264,21 @@ class Logger
     Stream LogVerbose() noexcept
     {
         Stream stream;
-        if (GetLevel() >= LogLevel::kVerbose)
+        if (IsLevelEnabled(LogLevel::kVerbose))
         {
             stream.SetPrint();
             std::time_t t = std::time(0);
             std::tm now;
             localtime_r(&t, &now);
-            stream << text_color_ << &now << appId_ << ctxId_ << "VERBOSE: [";
+            stream << text_color_ << &now << app_id_ << ctx_id_ << "VERBOSE: [";
         }
         return stream;
     }
 
   private:
-    const std::string_view appId_{"LCLM"};
-    const std::string_view ctxId_{"####"};
-    const std::string_view ctxDescription_{"####"};
+    const std::string_view app_id_{"LCLM"};
+    const std::string_view ctx_id_{"####"};
+    const std::string_view ctx_description_{"####"};
     const std::string_view text_color_{"\033[0;34m"};
     const std::string_view check_it_{"\033[101;30m !!! -> \033[0m"};
 };
