@@ -11,12 +11,15 @@
  * SPDX-License-Identifier: Apache-2.0
  ********************************************************************************/
 
+#include "score/mw/launch_manager/alive_monitor/details/ipc/IpcClient.hpp"
 #include "score/mw/launch_manager/alive_monitor/details/ipc/IpcServer.hpp"
 
 #include <unistd.h>
 #include <cerrno>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "score/os/utils/acl/access_control_list_mock.h"
 
@@ -30,13 +33,44 @@ namespace
 
 struct Payload
 {
+    explicit Payload(std::uint32_t v = 0U) noexcept : value(v) {}
     std::uint32_t value;
 };
 
 using Server = IpcServer<Payload, 4U>;
+using Client = IpcClient<Payload, 4U>;
+
+// Mock socket to reach error mappings not producible with real shared memory
+class SocketMock
+{
+  public:
+    MOCK_METHOD(ReturnCode, create, (const char*, mode_t));
+    MOCK_METHOD(ReturnCode, connect, (const char*));
+    MOCK_METHOD(void, close, ());
+    MOCK_METHOD(std::string_view, getName, (), (const));
+    MOCK_METHOD(bool, getOverflowFlag, ());
+    MOCK_METHOD(ReturnCode, tryPop, ());
+    MOCK_METHOD(ReturnCode, tryPeekMock, (Payload*&));
+
+    // gmock cannot mock member templates, so forward to a non-template mock
+    template <class P>
+    ReturnCode tryPeek(P*& elem)
+    {
+        return tryPeekMock(elem);
+    }
+    template <class P, typename... Args>
+    ReturnCode trySendEmplace(Args&&...)
+    {
+        return ReturnCode::kOk;
+    }
+};
+
+using StubServer = IpcServer<Payload, 4U, SocketMock>;
+using StubClient = IpcClient<Payload, 4U, SocketMock>;
 
 constexpr uid_t kUid{2121U};
 
+using ::testing::_;
 using ::testing::Return;
 
 TEST(IpcServerAclTest, GrantReadWriteAllowsReadAndWriteForUser)
@@ -94,6 +128,28 @@ TEST(IpcServerTest, SetAccessRightsFailsIfSharedMemoryDoesNotExist)
     EXPECT_FALSE(server.setAccessRights(2121U));
 }
 
+TEST(IpcServerTest, SetAccessRightsOnExistingSharedMemory)
+{
+    RecordProperty("Description", "setAccessRights opens the shared memory and applies the ACL without crashing.");
+    RecordProperty("DerivationTechnique", "explorative-testing");
+    Server server;
+    ASSERT_EQ(server.init("test_ipc_server_set_access_" + std::to_string(getpid())), Server::EIpcInitResult::kOk);
+    // Result depends on ACL support of the file system; the code path is what is exercised.
+    (void)server.setAccessRights(::getuid());
+}
+
+TEST(IpcServerTest, DestroyViaBasePointer)
+{
+    RecordProperty("Description", "Server and client objects can be deleted through a pointer to the IpcBase class.");
+    RecordProperty("DerivationTechnique", "explorative-testing");
+    using Base = IpcBase<Payload, 4U, Socket<sizeof(Payload), 4U>>;
+    using StubBase = IpcBase<Payload, 4U, SocketMock>;
+    std::unique_ptr<Base>{std::make_unique<Server>()}.reset();
+    std::unique_ptr<Base>{std::make_unique<Client>()}.reset();
+    std::unique_ptr<StubBase>{std::make_unique<StubServer>()}.reset();
+    std::unique_ptr<StubBase>{std::make_unique<StubClient>()}.reset();
+}
+
 TEST(IpcServerTest, ClearOverflowResetsOverflowIndication)
 {
     RecordProperty("TestType", "interface-test");
@@ -121,6 +177,112 @@ TEST(IpcServerTest, ClearOverflowResetsOverflowIndication)
 
     EXPECT_FALSE(server.sendEmplace(Payload{5U}));
     EXPECT_TRUE(server.hasOverflow());
+}
+
+TEST(IpcServerTest, InitMapsPermissionDenied)
+{
+    RecordProperty("Description", "kPermissionDenied from the socket is reported by server init.");
+    RecordProperty("DerivationTechnique", "error-guessing");
+    auto socket = std::make_unique<SocketMock>();
+    EXPECT_CALL(*socket, create(_, _)).WillOnce(Return(ReturnCode::kPermissionDenied));
+    StubServer server(std::move(socket));
+    EXPECT_EQ(server.init("stub"), StubServer::EIpcInitResult::kPermissionDenied);
+}
+
+TEST(IpcServerTest, InitFailsOnGenericError)
+{
+    RecordProperty("Description", "A generic socket error is reported as kFailed by server init.");
+    RecordProperty("DerivationTechnique", "error-guessing");
+    auto socket = std::make_unique<SocketMock>();
+    EXPECT_CALL(*socket, create(_, _)).WillOnce(Return(ReturnCode::kError));
+    StubServer server(std::move(socket));
+    EXPECT_EQ(server.init("stub"), StubServer::EIpcInitResult::kFailed);
+}
+
+TEST(IpcClientTest, ClientServerExchangeData)
+{
+    RecordProperty("Description", "A client connects to a server, sends data and the server peeks and pops it.");
+    RecordProperty("DerivationTechnique", "equivalence-classes");
+    Server server;
+    ASSERT_EQ(server.init("test_ipc_exchange_" + std::to_string(getpid())), Server::EIpcInitResult::kOk);
+    EXPECT_FALSE(server.hasOverflow());
+    Client client;
+    ASSERT_EQ(client.init(server.getPath()), Client::EIpcInitResult::kOk);
+    EXPECT_FALSE(client.hasOverflow());
+
+    Payload* peeked{};
+    EXPECT_EQ(server.peek(peeked), Server::EIpcPeekResult::kNoDataToRead);
+    EXPECT_TRUE(client.sendEmplace(5U));
+    ASSERT_EQ(server.peek(peeked), Server::EIpcPeekResult::kOk);
+    EXPECT_EQ(peeked->value, 5U);
+    EXPECT_TRUE(server.pop());
+    EXPECT_FALSE(server.pop());
+}
+
+TEST(IpcClientTest, UninitializedObjectsRejectOperations)
+{
+    RecordProperty("Description", "Operations before init() fail or report no data.");
+    RecordProperty("DerivationTechnique", "boundary-values");
+    Client client;
+    Payload* peeked{};
+    EXPECT_FALSE(client.hasOverflow());
+    EXPECT_FALSE(client.sendEmplace(1U));
+    EXPECT_EQ(client.peek(peeked), Client::EIpcPeekResult::kNoDataToRead);
+    EXPECT_FALSE(client.pop());
+}
+
+TEST(IpcClientTest, InitFailsOnGenericError)
+{
+    RecordProperty("Description", "A generic socket error is reported as kFailed by client init.");
+    RecordProperty("DerivationTechnique", "error-guessing");
+    auto socket = std::make_unique<SocketMock>();
+    EXPECT_CALL(*socket, connect(_)).WillOnce(Return(ReturnCode::kError));
+    StubClient client(std::move(socket));
+    EXPECT_EQ(client.init("stub"), StubClient::EIpcInitResult::kFailed);
+}
+
+TEST(IpcClientTest, InitMapsPermissionDenied)
+{
+    RecordProperty("Description", "kPermissionDenied from the socket is reported by client init.");
+    RecordProperty("DerivationTechnique", "error-guessing");
+    auto client_socket = std::make_unique<SocketMock>();
+    EXPECT_CALL(*client_socket, connect(_)).WillOnce(Return(ReturnCode::kPermissionDenied));
+    StubClient client(std::move(client_socket));
+    EXPECT_EQ(client.init("stub"), StubClient::EIpcInitResult::kPermissionDenied);
+}
+
+TEST(IpcClientTest, PeekMapsSocketErrors)
+{
+    RecordProperty("Description", "peek maps kQueueEmpty to kNoDataToRead and other errors to kIpcError.");
+    RecordProperty("DerivationTechnique", "equivalence-classes");
+    auto socket = std::make_unique<SocketMock>();
+    EXPECT_CALL(*socket, connect(_)).WillOnce(Return(ReturnCode::kOk));
+    EXPECT_CALL(*socket, tryPeekMock(_))
+        .WillOnce(Return(ReturnCode::kQueueEmpty))
+        .WillOnce(Return(ReturnCode::kError));
+    EXPECT_CALL(*socket, close());
+    StubClient client(std::move(socket));
+    ASSERT_EQ(client.init("stub"), StubClient::EIpcInitResult::kOk);
+    Payload* peeked{};
+    EXPECT_EQ(client.peek(peeked), StubClient::EIpcPeekResult::kNoDataToRead);
+    EXPECT_EQ(client.peek(peeked), StubClient::EIpcPeekResult::kIpcError);
+}
+
+TEST(IpcClientTest, MovedObjectsKeepWorking)
+{
+    RecordProperty("Description", "Move construction and move assignment transfer the initialized connection.");
+    RecordProperty("DerivationTechnique", "equivalence-classes");
+    Server server;
+    ASSERT_EQ(server.init("test_ipc_move_" + std::to_string(getpid())), Server::EIpcInitResult::kOk);
+    Server moved(std::move(server));
+    Server assigned;
+    assigned = std::move(moved);
+    Client client;
+    ASSERT_EQ(client.init(assigned.getPath()), Client::EIpcInitResult::kOk);
+    Client moved_client(std::move(client));
+    Client assigned_client;
+    assigned_client = std::move(moved_client);
+    EXPECT_TRUE(assigned_client.sendEmplace(3U));
 }
 
 TEST(IpcServerTest, ClearOverflowWithoutInitializationDoesNothing)

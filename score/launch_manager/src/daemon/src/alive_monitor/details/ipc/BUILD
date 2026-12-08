@@ -67,6 +67,15 @@ lm_cc_test(
 )
 
 lm_cc_test(
+    name = "socket_UT",
+    srcs = ["socket_UT.cpp"],
+    deps = [
+        ":ipc_impl",
+        "@googletest//:gtest_main",
+    ],
+)
+
+lm_cc_test(
     name = "ringbuffer_UT",
     srcs = ["ringbuffer_UT.cpp"],
     deps = [
